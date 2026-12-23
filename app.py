@@ -1,8 +1,18 @@
 import urllib.parse
 from datetime import datetime
 import streamlit as st
+from supabase import create_client
 
 st.set_page_config(page_title="ParchiPay by DigiNebula — WhatsApp Bill & Fee Receipt Maker", page_icon="logo.png", layout="centered")
+
+@st.cache_resource
+def init_supabase():
+    try:
+        return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+    except Exception:
+        return None
+
+supabase = init_supabase()
 
 st.image("logo.png", width=90)
 st.title("ParchiPay")
@@ -17,6 +27,10 @@ mode = st.radio(
 today = datetime.now().strftime("%d %b %Y")
 lines = []
 pay_amount = 0.0
+paid_record = 0.0
+due_record = 0.0
+person_display = ""
+batch_period_display = ""
 
 if mode == "🛒 Shop / Order Bill":
     col1, col2 = st.columns(2)
@@ -51,11 +65,14 @@ if mode == "🛒 Shop / Order Bill":
     st.metric("Grand Total", f"₹{total:,.2f}")
 
     business_display = shop.strip() or "My Store"
+    person_display = cust_name.strip()
     pay_amount = total
+    paid_record = total
+    due_record = 0.0
 
     lines = [f"*{business_display.upper()}*", f"Date: {today}"]
-    if cust_name.strip():
-        lines.append(f"Customer: {cust_name.strip()}")
+    if person_display:
+        lines.append(f"Customer: {person_display}")
     lines.append("------------------------")
     lines.append("\n".join(items) if items else "(Add items above)")
     lines.append("------------------------")
@@ -79,12 +96,15 @@ else:
         due_amt = st.number_input("Pending Balance / Due (₹)", min_value=0.0, step=100.0)
 
     business_display = institute.strip() or "Coaching Institute"
-    # If there is a pending due, UPI link requests the due amount; otherwise shows paid amount
+    person_display = student_name.strip()
+    batch_period_display = f"{batch_name.strip()} | {fee_month.strip()}".strip(" |")
     pay_amount = due_amt if due_amt > 0 else 0.0
+    paid_record = paid_amt
+    due_record = due_amt
 
     lines = [f"*{business_display.upper()} — FEE RECEIPT*", f"Date: {today}"]
-    if student_name.strip():
-        lines.append(f"Student: {student_name.strip()}")
+    if person_display:
+        lines.append(f"Student: {person_display}")
     if batch_name.strip():
         lines.append(f"Batch: {batch_name.strip()}")
     if fee_month.strip():
@@ -118,4 +138,44 @@ encoded_bill = urllib.parse.quote(bill_text)
 base = "https://api." + "whatsapp.com" + "/send"
 wa_url = f"{base}?phone={wa_phone}&text={encoded_bill}" if wa_phone else f"{base}?text={encoded_bill}"
 
-st.link_button("📲 Send Receipt on WhatsApp", wa_url, use_container_width=True, type="primary")
+b1, b2 = st.columns(2)
+with b1:
+    st.link_button("📲 Send Receipt on WhatsApp", wa_url, use_container_width=True, type="primary")
+
+with b2:
+    if st.button("💾 Save to Cloud History", use_container_width=True):
+        if supabase is None:
+            st.error("Add SUPABASE_URL and SUPABASE_KEY in Streamlit App Settings → Secrets.")
+        elif (paid_record + due_record) <= 0:
+            st.warning("Enter an item or fee amount before saving.")
+        else:
+            supabase.table("parchipay_records").insert({
+                "receipt_type": "coaching" if mode == "🎓 Coaching / Tuition Fee" else "shop",
+                "business_name": business_display,
+                "upi_id": upi.strip() or None,
+                "person_name": person_display or None,
+                "person_phone": wa_phone or None,
+                "batch_or_period": batch_period_display or None,
+                "amount_paid": paid_record,
+                "amount_due": due_record,
+                "receipt_text": bill_text,
+            }).execute()
+            st.success("Saved to Supabase!")
+
+if supabase is not None:
+    with st.expander("📜 View Saved History & Pending Dues"):
+        default_search = business_display if business_display not in ["My Store", "Coaching Institute"] else ""
+        search_biz = st.text_input("Enter your exact Shop or Coaching Name to load records", value=default_search)
+        if search_biz.strip():
+            res = (
+                supabase.table("parchipay_records")
+                .select("created_at, receipt_type, person_name, batch_or_period, amount_paid, amount_due")
+                .eq("business_name", search_biz.strip())
+                .order("created_at", desc=True)
+                .limit(20)
+                .execute()
+            )
+            if res.data:
+                st.dataframe(res.data, use_container_width=True)
+            else:
+                st.caption("No records found yet for this business name.")
