@@ -2,10 +2,11 @@ import urllib.parse
 from datetime import datetime
 import streamlit as st
 
-st.set_page_config(page_title="ParchiPay — Instant WhatsApp Bill & UPI Maker", page_icon="🧾", layout="centered")
+st.set_page_config(page_title="ParchiPay by DigiNebula — WhatsApp Bill & UPI Maker", page_icon="logo.png", layout="centered")
 
-st.title("🧾 ParchiPay")
-st.caption("Instant WhatsApp bills with a direct UPI pay link. Free & no login needed.")
+st.image("logo.png", width=90)
+st.title("ParchiPay")
+st.caption("Instant WhatsApp bills with a direct UPI pay link — by DigiNebula.")
 
 col1, col2 = st.columns(2)
 with col1:
@@ -57,7 +58,7 @@ if upi.strip() and total > 0:
     )
     lines.append(f"\n💳 Pay via UPI:\n{upi_link}")
 
-lines.append("\nMade with ParchiPay")
+lines.append("\nMade with ParchiPay by DigiNebula")
 bill_text = "\n".join(lines)
 
 st.subheader("Receipt Preview")
