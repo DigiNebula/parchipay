@@ -271,7 +271,48 @@ def add_gst_profile(prefix, title):
                 "for exempt / nil-rated / non-taxable treatment."
             )
 
+    # Review Mode: these are user attestations, not automatic GSTN verification.
+    profile["review_checks"] = {}
+
+    profile["review_checks"]["registration"] = st.checkbox(
+        "I checked the current GST registration status on the official GST portal.",
+        key=f"{prefix}_review_registration",
+        help="This checkbox records your confirmation; ParchiPay does not perform live GSTIN verification.",
+    )
+    profile["review_checks"]["invoice_sequence"] = st.checkbox(
+        "I confirmed this document number is unique and follows my financial-year sequence.",
+        key=f"{prefix}_review_invoice_sequence",
+    )
+    profile["review_checks"]["place_of_supply"] = st.checkbox(
+        "I checked the place-of-supply treatment for this transaction.",
+        key=f"{prefix}_review_place_supply",
+    )
+
+    if status == "Regular GST registration":
+        if profile.get("supply_type") == "Taxable supply":
+            profile["review_checks"]["classification"] = st.checkbox(
+                "I verified the HSN/SAC classification for this supply.",
+                key=f"{prefix}_review_classification",
+            )
+            profile["review_checks"]["rate"] = st.checkbox(
+                "I verified the GST rate against the applicable official notification for the supply date.",
+                key=f"{prefix}_review_rate",
+            )
+        else:
+            profile["review_checks"]["exemption"] = st.checkbox(
+                "I verified that this supply legally qualifies for the selected exempt / nil-rated / non-taxable treatment.",
+                key=f"{prefix}_review_exemption",
+            )
+    elif status == "Composition scheme":
+        profile["review_checks"]["composition"] = st.checkbox(
+            "I confirmed that the business is eligible to use the composition scheme.",
+            key=f"{prefix}_review_composition",
+        )
+
     profile["valid"] = len(profile["errors"]) == 0
+    profile["review_pending"] = [
+        name for name, checked in profile["review_checks"].items() if not checked
+    ]
     return profile
 
 
@@ -381,12 +422,23 @@ if is_shop:
 
     st.divider()
     gst_profile = add_gst_profile("shop", "GST & Document Settings — Shop")
-    registered = gst_profile["status"] != "Not GST registered"
+    profile_registered = gst_profile["status"] != "Not GST registered"
+    ordinary_receipt_only = False
+    if profile_registered:
+        ordinary_receipt_only = st.checkbox(
+            "Create an ordinary receipt only (do not issue a GST document or charge GST)",
+            key="shop_ordinary_receipt_only",
+            help="Use this when you only need proof of payment. This does not replace a required GST invoice or bill of supply.",
+        )
+    registered = profile_registered and not ordinary_receipt_only
     regular_taxable = (
-        gst_profile["status"] == "Regular GST registration"
+        registered
+        and gst_profile["status"] == "Regular GST registration"
         and gst_profile.get("supply_type") == "Taxable supply"
     )
     gst_enabled = regular_taxable
+    if ordinary_receipt_only:
+        gst_profile["document_type"] = "Ordinary Payment Receipt (No GST)"
     same_state = gst_profile["same_state"]
 
     if registered and gst_profile["status"] == "Regular GST registration":
@@ -581,12 +633,23 @@ else:
 
     st.divider()
     gst_profile = add_gst_profile("coaching", "GST & Document Settings — Coaching")
-    registered = gst_profile["status"] != "Not GST registered"
+    profile_registered = gst_profile["status"] != "Not GST registered"
+    ordinary_receipt_only = False
+    if profile_registered:
+        ordinary_receipt_only = st.checkbox(
+            "Create an ordinary receipt only (do not issue a GST document or charge GST)",
+            key="coaching_ordinary_receipt_only",
+            help="Use this when you only need proof of payment. This does not replace a required GST invoice or bill of supply.",
+        )
+    registered = profile_registered and not ordinary_receipt_only
     regular_taxable = (
-        gst_profile["status"] == "Regular GST registration"
+        registered
+        and gst_profile["status"] == "Regular GST registration"
         and gst_profile.get("supply_type") == "Taxable supply"
     )
     gst_enabled = regular_taxable
+    if ordinary_receipt_only:
+        gst_profile["document_type"] = "Ordinary Payment Receipt (No GST)"
     same_state = gst_profile["same_state"]
 
     rate = Decimal("0")
@@ -716,6 +779,10 @@ else:
             "Enter SAC and complete custom-rate verification, if applicable."
         )
         gst_profile["valid"] = False
+    if regular_taxable and not gst_profile["review_checks"].get("classification"):
+        gst_profile["review_pending"].append("classification")
+    if regular_taxable and not gst_profile["review_checks"].get("rate"):
+        gst_profile["review_pending"].append("rate")
 
 
 # =========================================================
@@ -738,52 +805,99 @@ bill_text = "\n".join(lines)
 
 
 # =========================================================
-# VALIDATION AND PREVIEW
+# REVIEW MODE: VALIDATION, STATUS AND PREVIEW
 # =========================================================
 
 amount_valid = (paid_record + due_record) > ZERO
 items_valid = (not is_shop) or (len(items) > 0)
-gst_valid = bool(gst_profile["valid"])
 
-if is_shop and regular_taxable and item_validation_errors:
-    for error in item_validation_errors:
-        st.error(error)
-
-custom_errors = []
+# Hard errors block GST documents. User review confirmations are handled
+# separately as Pending Review. No checkbox is treated as an external verification.
+gst_hard_errors = list(gst_profile.get("errors", []))
 if is_shop and regular_taxable:
-    custom_errors = item_validation_errors
+    gst_hard_errors.extend(item_validation_errors)
 elif not is_shop and regular_taxable:
     if custom_rate and (not custom_reason or not custom_confirmed):
-        custom_errors.append("Custom GST rate requires a reason and verification confirmation.")
+        gst_hard_errors.append(
+            "Custom GST rate needs a reason and independent verification confirmation."
+        )
 
-receipt_valid = amount_valid and items_valid and gst_valid and not custom_errors
+# For ordinary receipts, GST profile checks do not prevent sending a plain
+# payment receipt. For GST documents, they determine Ready / Pending / Blocked.
+if not amount_valid or not items_valid:
+    document_status = "Blocked"
+    status_reason = "Add the required item or payment amount before creating the document."
+elif ordinary_receipt_only or gst_profile["status"] == "Not GST registered":
+    document_status = "Ready"
+    status_reason = "Ordinary non-GST receipt; no GST has been charged."
+else:
+    if gst_hard_errors:
+        document_status = "Blocked"
+        status_reason = "Correct the critical GST/document errors before issuing this document."
+    elif gst_profile.get("review_pending"):
+        document_status = "Pending Review"
+        status_reason = "One or more GST compliance checks still need confirmation."
+    else:
+        document_status = "Ready"
+        status_reason = "All required user review confirmations are complete."
+
+# A GST document is sendable only when its review status is Ready.
+# Ordinary non-GST receipts remain usable even if the GST profile has not passed.
+receipt_valid = amount_valid and items_valid and (
+    ordinary_receipt_only
+    or gst_profile["status"] == "Not GST registered"
+    or document_status == "Ready"
+)
+
+# Keep the review result inside the saved WhatsApp text / history record.
+bill_text += (
+    f"\\n\\nParchiPay Review Status: {document_status}"
+    f"\\nReview Note: {status_reason}"
+)
 
 if not amount_valid:
     st.info("Add at least one item or enter a fee amount greater than zero.")
 if is_shop and not items_valid:
     st.info("Add at least one named item.")
-if not gst_valid:
-    st.warning("This document cannot be sent or saved until the GST profile errors are corrected.")
-if custom_errors:
-    st.warning("Complete the HSN/SAC and custom-rate checks before sending or saving.")
+
+st.divider()
+st.subheader("GST Compliance Review")
+
+if document_status == "Ready":
+    st.success(f"Status: {document_status} — {status_reason}")
+elif document_status == "Pending Review":
+    st.warning(f"Status: {document_status} — {status_reason}")
+    st.write("Pending checks:")
+    for check in gst_profile.get("review_pending", []):
+        st.write(f"- {check.replace('_', ' ').title()}")
+elif document_status == "Blocked":
+    st.error(f"Status: {document_status} — {status_reason}")
+    for error in gst_hard_errors:
+        st.write(f"- {error}")
+
+st.caption(
+    "Review Mode is a workflow safeguard, not a legal certification. "
+    "ParchiPay does not currently perform live GSTIN verification, automatically "
+    "classify HSN/SAC, determine exemption eligibility, validate the legally "
+    "applicable rate or place of supply, or independently reserve statutory "
+    "invoice numbers. User confirmations are not substitutes for official checks."
+)
 
 st.divider()
 st.subheader("Receipt Preview")
 st.code(bill_text, language=None)
 
-if gst_profile["status"] == "Not GST registered":
-    st.caption("Non-GST document: ParchiPay has not added GST.")
+if gst_profile["status"] == "Not GST registered" or ordinary_receipt_only:
+    st.caption("Ordinary non-GST receipt: ParchiPay has not added GST.")
 elif gst_profile["status"] == "Composition scheme":
     st.caption("Bill of Supply mode: no GST is separately charged.")
 elif gst_profile.get("supply_type") == "Exempt / nil-rated / non-taxable supply":
     st.caption("Bill of Supply mode: no GST is calculated for this selected treatment.")
 
 st.warning(
-    "Important: ParchiPay performs calculations and format checks only. "
-    "It does not verify GST registration status, HSN/SAC classification, "
-    "exemption eligibility, tax-rate legality, place-of-supply rules or "
-    "statutory invoice-number sequence. Verify these with the GST portal "
-    "and a qualified GST practitioner before issuing a legal GST document."
+    "Before issuing a GST document, verify the transaction's legal treatment "
+    "and all mandatory particulars with the official GST portal / applicable "
+    "notifications and a qualified GST practitioner."
 )
 
 
