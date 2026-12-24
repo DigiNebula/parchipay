@@ -1,4 +1,3 @@
-
 import re
 import uuid
 import urllib.parse
@@ -9,73 +8,50 @@ import streamlit as st
 from supabase import create_client
 
 
-# =====================================================
+# =========================================================
 # PAGE CONFIGURATION
-# =====================================================
+# =========================================================
 
 st.set_page_config(
     page_title="ParchiPay by DigiNebula — WhatsApp Bill & Fee Receipt Maker",
     page_icon="ParchiPay Web Icon.png",
-    layout="centered"
+    layout="centered",
 )
 
 CENT = Decimal("0.01")
-
-GST_RATES = [0, 5, 12, 18, 28]
+ZERO = Decimal("0.00")
+# Quick-pick shortcuts only; they are not a complete GST rate catalogue.
+# The correct rate must be checked against the current HSN/SAC notification.
+STANDARD_GST_RATES = [5, 18, 40]
 
 STATES = {
-    "Andhra Pradesh": "37",
-    "Arunachal Pradesh": "12",
-    "Assam": "18",
-    "Bihar": "10",
-    "Chhattisgarh": "22",
-    "Goa": "30",
-    "Gujarat": "24",
-    "Haryana": "06",
-    "Himachal Pradesh": "02",
-    "Jharkhand": "20",
-    "Karnataka": "29",
-    "Kerala": "32",
-    "Madhya Pradesh": "23",
-    "Maharashtra": "27",
-    "Manipur": "14",
-    "Meghalaya": "17",
-    "Mizoram": "15",
-    "Nagaland": "13",
-    "Odisha": "21",
-    "Punjab": "03",
-    "Rajasthan": "08",
-    "Sikkim": "11",
-    "Tamil Nadu": "33",
-    "Telangana": "36",
-    "Tripura": "16",
-    "Uttar Pradesh": "09",
-    "Uttarakhand": "05",
-    "West Bengal": "19",
-    "Andaman and Nicobar Islands": "35",
-    "Chandigarh": "04",
-    "Dadra and Nagar Haveli and Daman and Diu": "26",
-    "Delhi": "07",
-    "Jammu and Kashmir": "01",
-    "Ladakh": "38",
-    "Lakshadweep": "31",
-    "Puducherry": "34"
+    "Andhra Pradesh": "37", "Arunachal Pradesh": "12", "Assam": "18",
+    "Bihar": "10", "Chhattisgarh": "22", "Goa": "30", "Gujarat": "24",
+    "Haryana": "06", "Himachal Pradesh": "02", "Jharkhand": "20",
+    "Karnataka": "29", "Kerala": "32", "Madhya Pradesh": "23",
+    "Maharashtra": "27", "Manipur": "14", "Meghalaya": "17",
+    "Mizoram": "15", "Nagaland": "13", "Odisha": "21", "Punjab": "03",
+    "Rajasthan": "08", "Sikkim": "11", "Tamil Nadu": "33",
+    "Telangana": "36", "Tripura": "16", "Uttar Pradesh": "09",
+    "Uttarakhand": "05", "West Bengal": "19",
+    "Andaman and Nicobar Islands": "35", "Chandigarh": "04",
+    "Dadra and Nagar Haveli and Daman and Diu": "26", "Delhi": "07",
+    "Jammu and Kashmir": "01", "Ladakh": "38", "Lakshadweep": "31",
+    "Puducherry": "34",
 }
 
 
-# =====================================================
-# SUPABASE CONNECTION
-# =====================================================
+# =========================================================
+# SUPABASE
+# =========================================================
 
 @st.cache_resource
 def init_supabase():
-
     try:
         return create_client(
             st.secrets["SUPABASE_URL"],
-            st.secrets["SUPABASE_KEY"]
+            st.secrets["SUPABASE_KEY"],
         )
-
     except Exception:
         return None
 
@@ -83,952 +59,670 @@ def init_supabase():
 supabase = init_supabase()
 
 
-# =====================================================
-# HELPER FUNCTIONS
-# =====================================================
+# =========================================================
+# HELPERS
+# =========================================================
 
 def money(value):
-    return Decimal(str(value)).quantize(
-        CENT,
-        rounding=ROUND_HALF_UP
-    )
+    return Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
 def rupees(value):
     return f"₹{money(value):,.2f}"
 
 
-def calculate_gst(amount, rate, inclusive):
+def display_rate(rate):
+    value = Decimal(str(rate)).normalize()
+    return f"{format(value, 'f')}%"
 
+
+def calculate_gst(amount, rate, inclusive):
+    """Calculate one line's GST. The caller must supply a legally verified rate."""
     amount = money(amount)
     rate = Decimal(str(rate))
 
     if inclusive:
-
-        base = money(
-            amount / (Decimal("1") + rate / Decimal("100"))
-        )
-
+        base = money(amount / (Decimal("1") + rate / Decimal("100")))
         tax = amount - base
         total = amount
-
     else:
-
         base = amount
-
-        tax = money(
-            base * rate / Decimal("100")
-        )
-
+        tax = money(base * rate / Decimal("100"))
         total = base + tax
-
-    cgst = money(tax / Decimal("2"))
-    sgst = tax - cgst
 
     return {
         "base": base,
         "tax": tax,
         "total": total,
-        "cgst": cgst,
-        "sgst": sgst,
-        "igst": tax
+        "cgst": money(tax / Decimal("2")),
+        "sgst": tax - money(tax / Decimal("2")),
+        "igst": tax,
+    }
+
+
+def no_gst_result(amount):
+    amount = money(amount)
+    return {
+        "base": amount, "tax": ZERO, "total": amount,
+        "cgst": ZERO, "sgst": ZERO, "igst": ZERO,
     }
 
 
 def validate_gstin(gstin, state_code):
-
     gstin = gstin.strip().upper()
-
     pattern = (
         r"^[0-9]{2}[A-Z]{5}[0-9]{4}"
         r"[A-Z][1-9A-Z]Z[0-9A-Z]$"
     )
-
     if not re.fullmatch(pattern, gstin):
-        return False, "GSTIN must contain 15 valid-format characters."
-
+        return False, "Enter a GSTIN in the correct 15-character format."
     if gstin[:2] != state_code:
-        return False, (
-            "GSTIN state code does not match the selected "
-            "business state."
-        )
-
+        return False, "GSTIN state code does not match the selected business state."
     return True, ""
 
 
 def get_phone(number):
-
-    digits = "".join(
-        ch for ch in number if ch.isdigit()
-    )
-
+    digits = "".join(ch for ch in number if ch.isdigit())
     if len(digits) == 10:
         return "91" + digits
-
     if len(digits) == 12 and digits.startswith("91"):
         return digits
-
     return ""
 
 
-def add_tax_breakup(lines, result, rate, same_state):
-
+def tax_breakup_lines(result, rate, same_state):
+    lines = []
     if same_state:
-
         half_rate = Decimal(str(rate)) / Decimal("2")
-
-        lines.append(
-            f"CGST ({half_rate:g}%): {rupees(result['cgst'])}"
-        )
-
-        lines.append(
-            f"SGST ({half_rate:g}%): {rupees(result['sgst'])}"
-        )
-
+        lines.append(f"CGST ({display_rate(half_rate)}): {rupees(result['cgst'])}")
+        lines.append(f"SGST ({display_rate(half_rate)}): {rupees(result['sgst'])}")
     else:
+        lines.append(f"IGST ({display_rate(rate)}): {rupees(result['igst'])}")
+    return lines
 
-        lines.append(
-            f"IGST ({rate}%): {rupees(result['igst'])}"
+
+def add_gst_profile(prefix, title):
+    """Collect and validate the supplier's GST status and basic place-of-supply details."""
+    st.subheader(title)
+    status = st.selectbox(
+        "GST registration / scheme",
+        [
+            "Not GST registered",
+            "Regular GST registration",
+            "Composition scheme",
+        ],
+        key=f"{prefix}_gst_status",
+        help="Choose the actual registration status of this business.",
+    )
+
+    profile = {
+        "status": status,
+        "gstin": "",
+        "gstin_valid": False,
+        "supplier_state": "",
+        "place_state": "",
+        "same_state": True,
+        "price_inclusive": False,
+        "document_type": "Payment Receipt / Non-GST Bill",
+        "invoice_number": "",
+        "supplier_address": "",
+        "customer_address": "",
+        "customer_gstin": "",
+        "valid": True,
+        "errors": [],
+    }
+
+    if status == "Not GST registered":
+        st.info(
+            "ParchiPay will create a normal bill/payment receipt. "
+            "GST charging and GST tax-invoice options will remain disabled."
         )
+        return profile
 
+    c1, c2 = st.columns(2)
+    with c1:
+        profile["gstin"] = st.text_input(
+            "Business GSTIN",
+            key=f"{prefix}_gstin",
+            placeholder="15-character GSTIN",
+        ).strip().upper()
+        profile["supplier_state"] = st.selectbox(
+            "Business State",
+            list(STATES.keys()),
+            key=f"{prefix}_supplier_state",
+        )
+    with c2:
+        profile["place_state"] = st.selectbox(
+            "Place of Supply State",
+            list(STATES.keys()),
+            key=f"{prefix}_place_state",
+        )
+        profile["invoice_number"] = st.text_input(
+            "Document serial number",
+            key=f"{prefix}_document_number",
+            placeholder="Enter your next serial number",
+            help="Enter the business's properly maintained consecutive financial-year serial number. ParchiPay does not generate or verify statutory numbering.",
+        ).strip()
 
-def add_gst_section(lines, title, result, rate, same_state):
+    profile["supplier_address"] = st.text_area(
+        "Supplier's registered / business address",
+        key=f"{prefix}_supplier_address",
+        height=70,
+    )
+    profile["customer_address"] = st.text_input(
+        "Customer address (where applicable)",
+        key=f"{prefix}_customer_address",
+    )
+    profile["customer_gstin"] = st.text_input(
+        "Customer GSTIN (if registered / applicable)",
+        key=f"{prefix}_customer_gstin",
+    ).strip().upper()
 
-    lines.append(f"\n*{title}*")
-
-    lines.append(
-        f"Taxable Value: {rupees(result['base'])}"
+    profile["same_state"] = (
+        profile["supplier_state"] == profile["place_state"]
     )
 
-    add_tax_breakup(
-        lines,
-        result,
-        rate,
-        same_state
+    valid, error = validate_gstin(
+        profile["gstin"], STATES[profile["supplier_state"]]
     )
+    profile["gstin_valid"] = valid
 
-    lines.append(
-        f"Total GST: {rupees(result['tax'])}"
+    if not valid:
+        profile["errors"].append(error)
+        st.error(error)
+
+    if not profile["invoice_number"]:
+        profile["errors"].append("Enter the document serial number.")
+        st.error("A document serial number is required for this registered-business document.")
+
+    if not profile["supplier_address"].strip():
+        profile["errors"].append("Enter the supplier address.")
+        st.error("Enter the supplier's business address.")
+
+    if profile["customer_gstin"]:
+        customer_pattern = (
+            r"^[0-9]{2}[A-Z]{5}[0-9]{4}"
+            r"[A-Z][1-9A-Z]Z[0-9A-Z]$"
+        )
+        if not re.fullmatch(customer_pattern, profile["customer_gstin"]):
+            profile["errors"].append("Customer GSTIN format is invalid.")
+            st.error("Customer GSTIN does not match the expected format.")
+
+    if status == "Composition scheme":
+        profile["document_type"] = "Bill of Supply — Composition"
+        st.warning(
+            "Composition taxpayers generally cannot collect GST separately "
+            "or issue a GST tax invoice. This mode calculates no GST."
+        )
+    else:
+        supply_type = st.radio(
+            "Supply tax treatment",
+            ["Taxable supply", "Exempt / nil-rated / non-taxable supply"],
+            key=f"{prefix}_supply_treatment",
+            help="Select only after confirming the correct legal treatment for this supply.",
+        )
+        profile["supply_type"] = supply_type
+        if supply_type == "Taxable supply":
+            profile["document_type"] = "Tax Invoice"
+        else:
+            profile["document_type"] = "Bill of Supply"
+            st.warning(
+                "Use this option only when the supply is legally eligible "
+                "for exempt / nil-rated / non-taxable treatment."
+            )
+
+    profile["valid"] = len(profile["errors"]) == 0
+    return profile
+
+
+def select_item_gst_rate(prefix, index):
+    """Rate picker with an auditable manual override; does not certify legality."""
+    choice = st.selectbox(
+        "GST rate",
+        [f"{rate}%" for rate in STANDARD_GST_RATES] + ["Custom — verify legally"],
+        index=1,
+        key=f"{prefix}_rate_choice_{index}",
     )
+    st.caption("Quick picks are shortcuts, not a complete rate list. Confirm the exact rate for the HSN/SAC and supply date.")
+    if choice == "Custom — verify legally":
+        rate = st.number_input(
+            "Custom GST rate (%)",
+            min_value=0.0,
+            max_value=100.0,
+            value=18.0,
+            step=0.1,
+            key=f"{prefix}_custom_rate_{index}",
+        )
+        reason = st.text_input(
+            "Reason / verification reference for custom rate",
+            key=f"{prefix}_custom_reason_{index}",
+            placeholder="e.g. applicable notification / CA confirmation",
+        ).strip()
+        confirmed = st.checkbox(
+            "I have independently verified that this rate applies to this item.",
+            key=f"{prefix}_custom_confirm_{index}",
+        )
+        return Decimal(str(rate)), reason, confirmed, True
+
+    return Decimal(choice.replace("%", "")), "", True, False
 
 
-def get_invoice_id(mode_key):
-
-    key = f"receipt_id_{mode_key}"
-
+def new_reference(mode_key):
+    key = f"receipt_reference_{mode_key}"
     if key not in st.session_state:
-        st.session_state[key] = str(uuid.uuid4()).upper()
-
+        st.session_state[key] = str(uuid.uuid4()).split("-")[0].upper()
     return st.session_state[key]
 
 
-# =====================================================
+# =========================================================
 # HEADER
-# =====================================================
+# =========================================================
 
-st.image(
-    "ParchiPay Web Icon.png",
-    width=200
-)
+try:
+    st.image("ParchiPay Web Icon.png", width=200)
+except Exception:
+    pass
 
 st.title("ParchiPay")
-
 st.caption(
     "Instant WhatsApp bills & coaching fee receipts "
     "with UPI pay links — by DigiNebula."
 )
-
 st.divider()
 
 
-# =====================================================
-# RECEIPT TYPE
-# =====================================================
+# =========================================================
+# RECEIPT MODE AND COMMON STATE
+# =========================================================
 
 mode = st.radio(
     "Select Receipt Type",
-    [
-        "🛒 Shop / Order Bill",
-        "🎓 Coaching / Tuition Fee"
-    ],
-    horizontal=True
+    ["🛒 Shop / Order Bill", "🎓 Coaching / Tuition Fee"],
+    horizontal=True,
 )
-
 is_shop = mode == "🛒 Shop / Order Bill"
-
 mode_key = "shop" if is_shop else "coaching"
-
-receipt_id = get_invoice_id(mode_key)
-
+reference = new_reference(mode_key)
 today = datetime.now().strftime("%d %b %Y")
 
 lines = []
-
 gst_enabled = False
 gst_valid = True
 same_state = True
-gst_rate = 0
-gst_inclusive = False
-
-pay_amount = Decimal("0.00")
-paid_record = Decimal("0.00")
-due_record = Decimal("0.00")
-
+gst_profile = None
+pay_amount = ZERO
+paid_record = ZERO
+due_record = ZERO
 business_display = ""
 person_display = ""
 batch_period_display = ""
 upi = ""
 cust_phone = ""
+receipt_valid = False
 
 
-# =====================================================
+# =========================================================
 # SHOP / ORDER BILL
-# =====================================================
+# =========================================================
 
 if is_shop:
-
     st.subheader("Business Details")
+    c1, c2 = st.columns(2)
 
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        shop = st.text_input(
-            "Shop / Business Name",
-            placeholder="e.g. Sharma Kirana Store"
-        )
-
-        cust_name = st.text_input(
-            "Customer Name (Optional)",
-            placeholder="e.g. Rahul"
-        )
-
-    with col2:
-
-        upi = st.text_input(
-            "Your UPI ID (Optional)",
-            placeholder="e.g. 9876543210@upi"
-        )
-
-        cust_phone = st.text_input(
-            "Customer WhatsApp (10 digits)",
-            placeholder="e.g. 9876543210"
-        )
+    with c1:
+        shop = st.text_input("Shop / Business Name", placeholder="e.g. Sharma Kirana Store")
+        cust_name = st.text_input("Customer Name (Optional)")
+    with c2:
+        upi = st.text_input("Your UPI ID (Optional)", placeholder="e.g. 9876543210@upi")
+        cust_phone = st.text_input("Customer WhatsApp (10 digits)")
 
     business_display = shop.strip() or "My Store"
     person_display = cust_name.strip()
 
-    # -------------------------------------------------
-    # SHOP GST SETTINGS
-    # -------------------------------------------------
-
     st.divider()
-    st.subheader("GST Settings — Shop")
-
-    gst_enabled = st.checkbox(
-        "Enable GST for Shop Bills",
-        key="shop_gst_enabled"
+    gst_profile = add_gst_profile("shop", "GST & Document Settings — Shop")
+    registered = gst_profile["status"] != "Not GST registered"
+    regular_taxable = (
+        gst_profile["status"] == "Regular GST registration"
+        and gst_profile.get("supply_type") == "Taxable supply"
     )
+    gst_enabled = regular_taxable
+    same_state = gst_profile["same_state"]
 
-    if gst_enabled:
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-
-            gstin = st.text_input(
-                "Business GSTIN",
-                placeholder="15-character GSTIN",
-                key="shop_gstin"
-            ).strip().upper()
-
-            supplier_state = st.selectbox(
-                "Business State",
-                list(STATES.keys()),
-                key="shop_supplier_state"
-            )
-
-        with col2:
-
-            place_state = st.selectbox(
-                "Place of Supply State",
-                list(STATES.keys()),
-                key="shop_place_state"
-            )
-
-            price_type = st.radio(
-                "Product Price Type",
-                [
-                    "GST Exclusive",
-                    "GST Inclusive"
-                ],
-                key="shop_price_type"
-            )
-
+    if registered and gst_profile["status"] == "Regular GST registration":
+        price_type = st.radio(
+            "Product price type",
+            ["GST Exclusive", "GST Inclusive"],
+            horizontal=True,
+            key="shop_price_type",
+        )
         gst_inclusive = price_type == "GST Inclusive"
-
-        same_state = supplier_state == place_state
-
-        gst_valid, gst_error = validate_gstin(
-            gstin,
-            STATES[supplier_state]
-        )
-
-        if not gst_valid:
-            st.error(gst_error)
-
-        st.caption(
-            "Select the legally applicable place of supply. "
-            "For goods, this is generally determined by the "
-            "location of delivery, subject to GST rules."
-        )
-
-    # -------------------------------------------------
-    # SHOP ITEMS
-    # -------------------------------------------------
+    else:
+        gst_inclusive = False
 
     st.divider()
     st.subheader("Items")
-
     if "shop_rows" not in st.session_state:
         st.session_state.shop_rows = 1
 
     items = []
-
+    item_validation_errors = []
     for i in range(st.session_state.shop_rows):
-
         st.markdown(f"**Item {i + 1}**")
-
         c1, c2, c3 = st.columns([3, 1, 2])
-
         with c1:
-
-            name = st.text_input(
-                "Item Name",
-                key=f"shop_name_{i}",
-                placeholder="Product name"
-            )
-
+            name = st.text_input("Item / Service Name", key=f"shop_name_{i}")
         with c2:
-
             qty = st.number_input(
-                "Quantity",
-                min_value=1,
-                value=1,
-                step=1,
-                key=f"shop_qty_{i}"
+                "Quantity", min_value=1, value=1, step=1, key=f"shop_qty_{i}"
             )
-
         with c3:
-
             price = st.number_input(
-                "Unit Price (₹)",
-                min_value=0.0,
-                value=0.0,
-                step=1.0,
-                key=f"shop_price_{i}"
+                "Unit Price (₹)", min_value=0.0, value=0.0,
+                step=1.0, key=f"shop_price_{i}"
             )
 
-        if gst_enabled:
+        hsn_sac = ""
+        rate = Decimal("0")
+        override_reason = ""
+        override_confirmed = True
+        is_custom_rate = False
 
-            rate = st.selectbox(
-                "GST Rate",
-                GST_RATES,
-                index=3,
-                format_func=lambda x: f"{x}%",
-                key=f"shop_rate_{i}"
+        if regular_taxable:
+            hsn_sac = st.text_input(
+                "HSN / SAC code",
+                key=f"shop_hsn_{i}",
+                placeholder="Enter the applicable HSN/SAC",
+            ).strip()
+            rate, override_reason, override_confirmed, is_custom_rate = (
+                select_item_gst_rate("shop", i)
             )
-
-        else:
-
-            rate = 0
+            if not hsn_sac:
+                item_validation_errors.append(f"Item {i + 1}: HSN/SAC is required.")
+            if is_custom_rate and (not override_reason or not override_confirmed):
+                item_validation_errors.append(
+                    f"Item {i + 1}: custom rate needs a reason and verification confirmation."
+                )
+        elif registered:
+            hsn_sac = st.text_input(
+                "HSN / SAC code (where applicable)",
+                key=f"shop_hsn_{i}",
+            ).strip()
 
         if name.strip():
-
-            raw_amount = money(
-                Decimal(str(price)) * Decimal(str(qty))
-            )
-
-            result = calculate_gst(
-                raw_amount,
-                rate,
-                gst_inclusive
-            ) if gst_enabled else {
-                "base": raw_amount,
-                "tax": Decimal("0.00"),
-                "total": raw_amount,
-                "cgst": Decimal("0.00"),
-                "sgst": Decimal("0.00"),
-                "igst": Decimal("0.00")
-            }
+            raw_amount = money(Decimal(str(price)) * Decimal(str(qty)))
+            if regular_taxable:
+                result = calculate_gst(raw_amount, rate, gst_inclusive)
+            else:
+                result = no_gst_result(raw_amount)
 
             items.append({
                 "name": name.strip(),
                 "qty": qty,
                 "price": money(price),
+                "hsn_sac": hsn_sac,
                 "rate": rate,
-                "result": result
+                "custom_rate": is_custom_rate,
+                "override_reason": override_reason,
+                "result": result,
             })
-
         st.divider()
 
     c1, c2 = st.columns(2)
-
     with c1:
-
-        if st.button(
-            "+ Add Another Item",
-            use_container_width=True
-        ):
-
+        if st.button("+ Add Another Item", use_container_width=True):
             st.session_state.shop_rows += 1
             st.rerun()
-
     with c2:
-
         if st.button(
             "− Remove Last Item",
             disabled=st.session_state.shop_rows <= 1,
-            use_container_width=True
+            use_container_width=True,
         ):
-
             last = st.session_state.shop_rows - 1
-
-            for prefix in [
-                "shop_name_",
-                "shop_qty_",
-                "shop_price_",
-                "shop_rate_"
-            ]:
-
-                st.session_state.pop(
-                    f"{prefix}{last}",
-                    None
-                )
-
+            for prefix in ("shop_name_", "shop_qty_", "shop_price_", "shop_hsn_",
+                           "shop_rate_choice_", "shop_custom_rate_",
+                           "shop_custom_reason_", "shop_custom_confirm_"):
+                st.session_state.pop(f"{prefix}{last}", None)
             st.session_state.shop_rows -= 1
             st.rerun()
 
-    # -------------------------------------------------
-    # SHOP TOTALS
-    # -------------------------------------------------
-
-    subtotal = sum(
-        (item["result"]["base"] for item in items),
-        Decimal("0.00")
-    )
-
-    total_gst = sum(
-        (item["result"]["tax"] for item in items),
-        Decimal("0.00")
-    )
-
-    grand_total = sum(
-        (item["result"]["total"] for item in items),
-        Decimal("0.00")
-    )
-
-    total_cgst = sum(
-        (item["result"]["cgst"] for item in items),
-        Decimal("0.00")
-    )
-
-    total_sgst = sum(
-        (item["result"]["sgst"] for item in items),
-        Decimal("0.00")
-    )
-
-    # -------------------------------------------------
-    # SHOP GST SUMMARY
-    # -------------------------------------------------
+    subtotal = sum((x["result"]["base"] for x in items), ZERO)
+    total_gst = sum((x["result"]["tax"] for x in items), ZERO)
+    grand_total = sum((x["result"]["total"] for x in items), ZERO)
+    total_cgst = sum((x["result"]["cgst"] for x in items), ZERO)
+    total_sgst = sum((x["result"]["sgst"] for x in items), ZERO)
 
     st.subheader("Bill Summary")
-
-    st.metric(
-        "Taxable Subtotal",
-        rupees(subtotal)
-    )
-
+    st.metric("Taxable Subtotal" if gst_enabled else "Subtotal", rupees(subtotal))
     if gst_enabled:
-
-        st.metric(
-            "Total GST",
-            rupees(total_gst)
-        )
-
+        st.metric("Total GST", rupees(total_gst))
         if same_state:
-
             c1, c2 = st.columns(2)
-
             c1.metric("CGST", rupees(total_cgst))
             c2.metric("SGST", rupees(total_sgst))
-
         else:
-
-            st.metric(
-                "IGST",
-                rupees(total_gst)
-            )
-
-    st.metric(
-        "Grand Total",
-        rupees(grand_total)
-    )
+            st.metric("IGST", rupees(total_gst))
+    st.metric("Grand Total", rupees(grand_total))
 
     pay_amount = grand_total
     paid_record = grand_total
-    due_record = Decimal("0.00")
-
-    # -------------------------------------------------
-    # SHOP RECEIPT TEXT
-    # -------------------------------------------------
+    due_record = ZERO
 
     lines = [
         f"*{business_display.upper()}*",
-        f"Receipt No: {receipt_id}",
-        f"Date: {today}"
+        f"Document: {gst_profile['document_type']}",
+        f"Document No: {gst_profile['invoice_number'] or 'Internal reference only'}",
+        f"Receipt Reference: {reference}",
+        f"Date: {today}",
     ]
-
-    if gst_enabled:
-
+    if registered:
         lines.extend([
-            f"GSTIN: {gstin}",
-            f"Business State: {supplier_state}",
-            f"Place of Supply: {place_state}"
+            f"GSTIN: {gst_profile['gstin']}",
+            f"Supplier Address: {gst_profile['supplier_address']}",
+            f"Business State: {gst_profile['supplier_state']}",
+            f"Place of Supply: {gst_profile['place_state']}",
         ])
-
+        if gst_profile["customer_address"]:
+            lines.append(f"Customer Address: {gst_profile['customer_address']}")
+        if gst_profile["customer_gstin"]:
+            lines.append(f"Customer GSTIN: {gst_profile['customer_gstin']}")
     if person_display:
         lines.append(f"Customer: {person_display}")
 
-    lines.append("------------------------")
-    lines.append("*ITEM DETAILS*")
-
+    lines.extend(["------------------------", "*ITEM DETAILS*"])
     if items:
-
         for index, item in enumerate(items, 1):
-
             result = item["result"]
-
-            lines.append(
-                f"\n{index}. {item['name']}"
-            )
-
-            lines.append(
-                f"Qty: {item['qty']} × {rupees(item['price'])}"
-            )
-
+            lines.append(f"\n{index}. {item['name']}")
+            lines.append(f"HSN/SAC: {item['hsn_sac'] or 'Not entered'}")
+            lines.append(f"Qty: {item['qty']} × {rupees(item['price'])}")
             if gst_enabled:
-
-                lines.append(
-                    f"GST Rate: {item['rate']}%"
-                )
-
-                lines.append(
-                    f"Taxable Amount: {rupees(result['base'])}"
-                )
-
-                add_tax_breakup(
-                    lines,
-                    result,
-                    item["rate"],
-                    same_state
-                )
-
-                lines.append(
-                    f"Item GST: {rupees(result['tax'])}"
-                )
-
-            lines.append(
-                f"Item Total: {rupees(result['total'])}"
-            )
-
+                lines.append(f"GST Rate: {display_rate(item['rate'])}")
+                if item["custom_rate"]:
+                    lines.append(f"Custom-rate verification note: {item['override_reason']}")
+                lines.append(f"Taxable Amount: {rupees(result['base'])}")
+                lines.extend(tax_breakup_lines(result, item["rate"], same_state))
+                lines.append(f"Item GST: {rupees(result['tax'])}")
+            lines.append(f"Item Total: {rupees(result['total'])}")
     else:
+        lines.append("(Add at least one item above)")
 
-        lines.append("(Add items above)")
-
-    lines.append("------------------------")
-
-    lines.append(
-        f"Taxable Subtotal: {rupees(subtotal)}"
-    )
-
+    lines.extend(["------------------------", f"Subtotal / Taxable Value: {rupees(subtotal)}"])
     if gst_enabled:
-
-        lines.append(
-            f"Total GST: {rupees(total_gst)}"
-        )
-
+        lines.append(f"Total GST: {rupees(total_gst)}")
         if same_state:
-
-            lines.append(
-                f"Total CGST: {rupees(total_cgst)}"
-            )
-
-            lines.append(
-                f"Total SGST: {rupees(total_sgst)}"
-            )
-
+            lines.append(f"Total CGST: {rupees(total_cgst)}")
+            lines.append(f"Total SGST: {rupees(total_sgst)}")
         else:
-
-            lines.append(
-                f"Total IGST: {rupees(total_gst)}"
-            )
-
-    lines.append(
-        f"*GRAND TOTAL: {rupees(grand_total)}*"
-    )
+            lines.append(f"Total IGST: {rupees(total_gst)}")
+    lines.append(f"*GRAND TOTAL: {rupees(grand_total)}*")
 
 
-# =====================================================
+# =========================================================
 # COACHING / TUITION FEE
-# =====================================================
+# =========================================================
 
 else:
-
     st.subheader("Institute Details")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        institute = st.text_input(
-            "Coaching / Tutor Name",
-            placeholder="e.g. Apex Physics Classes"
-        )
-
-        student_name = st.text_input(
-            "Student Name",
-            placeholder="e.g. Aman Verma"
-        )
-
-        batch_name = st.text_input(
-            "Class / Batch",
-            placeholder="e.g. Class 12 Morning Batch"
-        )
-
-    with col2:
-
-        upi = st.text_input(
-            "Your UPI ID (Optional)",
-            placeholder="e.g. 9876543210@upi"
-        )
-
-        cust_phone = st.text_input(
-            "Student / Parent WhatsApp (10 digits)",
-            placeholder="e.g. 9876543210"
-        )
-
-        fee_month = st.text_input(
-            "Fee Month / Term",
-            value=datetime.now().strftime("%B %Y")
-        )
+    c1, c2 = st.columns(2)
+    with c1:
+        institute = st.text_input("Coaching / Tutor Name", placeholder="e.g. Apex Classes")
+        student_name = st.text_input("Student Name")
+        batch_name = st.text_input("Class / Batch")
+    with c2:
+        upi = st.text_input("Your UPI ID (Optional)", placeholder="e.g. 9876543210@upi")
+        cust_phone = st.text_input("Student / Parent WhatsApp (10 digits)")
+        fee_month = st.text_input("Fee Month / Term", value=datetime.now().strftime("%B %Y"))
 
     business_display = institute.strip() or "Coaching Institute"
     person_display = student_name.strip()
-
-    batch_period_display = (
-        f"{batch_name.strip()} | {fee_month.strip()}"
-    ).strip(" |")
-
-    # -------------------------------------------------
-    # COACHING GST SETTINGS
-    # -------------------------------------------------
+    batch_period_display = f"{batch_name.strip()} | {fee_month.strip()}".strip(" |")
 
     st.divider()
-    st.subheader("GST Settings — Coaching")
-
-    gst_enabled = st.checkbox(
-        "Enable GST for Coaching Fee Receipts",
-        key="coaching_gst_enabled"
+    gst_profile = add_gst_profile("coaching", "GST & Document Settings — Coaching")
+    registered = gst_profile["status"] != "Not GST registered"
+    regular_taxable = (
+        gst_profile["status"] == "Regular GST registration"
+        and gst_profile.get("supply_type") == "Taxable supply"
     )
+    gst_enabled = regular_taxable
+    same_state = gst_profile["same_state"]
 
-    if gst_enabled:
+    rate = Decimal("0")
+    custom_reason = ""
+    custom_confirmed = True
+    custom_rate = False
+    sac = ""
+    gst_inclusive = False
 
-        c1, c2 = st.columns(2)
-
-        with c1:
-
-            gstin = st.text_input(
-                "Institute GSTIN",
-                placeholder="15-character GSTIN",
-                key="coaching_gstin"
-            ).strip().upper()
-
-            supplier_state = st.selectbox(
-                "Institute State",
-                list(STATES.keys()),
-                key="coaching_supplier_state"
-            )
-
-        with c2:
-
-            place_state = st.selectbox(
-                "Place of Supply State",
-                list(STATES.keys()),
-                key="coaching_place_state"
-            )
-
-            gst_rate = st.selectbox(
-                "Applicable GST Rate",
-                GST_RATES,
-                index=3,
-                format_func=lambda x: f"{x}%",
-                key="coaching_gst_rate"
-            )
-
+    if regular_taxable:
+        sac = st.text_input("Applicable SAC code", key="coaching_sac").strip()
+        rate, custom_reason, custom_confirmed, custom_rate = (
+            select_item_gst_rate("coaching", 0)
+        )
         price_type = st.radio(
-            "Fee Amount Type",
-            [
-                "GST Exclusive",
-                "GST Inclusive"
-            ],
-            key="coaching_price_type"
+            "Fee amount type",
+            ["GST Exclusive", "GST Inclusive"],
+            horizontal=True,
+            key="coaching_price_type",
         )
-
         gst_inclusive = price_type == "GST Inclusive"
-
-        same_state = supplier_state == place_state
-
-        gst_valid, gst_error = validate_gstin(
-            gstin,
-            STATES[supplier_state]
-        )
-
-        if not gst_valid:
-            st.error(gst_error)
-
         st.warning(
-            "Coaching and educational services can have different "
-            "GST exemptions and tax treatments. Confirm the applicable "
-            "classification, rate and place of supply before charging GST."
+            "Coaching, tuition and educational services may have different GST "
+            "treatments. Confirm the exact service classification, exemption "
+            "eligibility, SAC and rate before issuing a GST document."
         )
-
-    # -------------------------------------------------
-    # FEE INPUTS
-    # -------------------------------------------------
 
     st.divider()
     st.subheader("Fee Details")
-
     c1, c2 = st.columns(2)
-
     with c1:
-
-        paid_amt = st.number_input(
-            "Amount Paid Now (₹)",
-            min_value=0.0,
-            value=0.0,
-            step=100.0
-        )
-
+        paid_amt = st.number_input("Amount Paid Now (₹)", min_value=0.0, value=0.0, step=100.0)
     with c2:
+        due_amt = st.number_input("Pending Fee Amount (₹)", min_value=0.0, value=0.0, step=100.0)
 
-        due_amt = st.number_input(
-            "Pending Fee Amount (₹)",
-            min_value=0.0,
-            value=0.0,
-            step=100.0
-        )
-
-    # -------------------------------------------------
-    # COACHING CALCULATIONS
-    # -------------------------------------------------
-
-    if gst_enabled:
-
-        paid_result = calculate_gst(
-            paid_amt,
-            gst_rate,
-            gst_inclusive
-        )
-
-        due_result = calculate_gst(
-            due_amt,
-            gst_rate,
-            gst_inclusive
-        )
-
-    else:
-
-        paid_result = calculate_gst(
-            paid_amt,
-            0,
-            False
-        )
-
-        due_result = calculate_gst(
-            due_amt,
-            0,
-            False
-        )
+    paid_result = (
+        calculate_gst(paid_amt, rate, gst_inclusive)
+        if regular_taxable else no_gst_result(paid_amt)
+    )
+    due_result = (
+        calculate_gst(due_amt, rate, gst_inclusive)
+        if regular_taxable else no_gst_result(due_amt)
+    )
 
     paid_final = paid_result["total"]
     due_final = due_result["total"]
-
     total_fee = paid_final + due_final
-
-    total_taxable = (
-        paid_result["base"] + due_result["base"]
-    )
-
-    total_gst = (
-        paid_result["tax"] + due_result["tax"]
-    )
-
-    total_cgst = (
-        paid_result["cgst"] + due_result["cgst"]
-    )
-
-    total_sgst = (
-        paid_result["sgst"] + due_result["sgst"]
-    )
-
-    # -------------------------------------------------
-    # COACHING SUMMARY
-    # -------------------------------------------------
+    total_taxable = paid_result["base"] + due_result["base"]
+    total_gst = paid_result["tax"] + due_result["tax"]
+    total_cgst = paid_result["cgst"] + due_result["cgst"]
+    total_sgst = paid_result["sgst"] + due_result["sgst"]
 
     st.subheader("Fee Summary")
-
-    st.metric(
-        "Total Fee Including GST",
-        rupees(total_fee)
-    )
-
-    st.metric(
-        "Amount Paid Including GST",
-        rupees(paid_final)
-    )
-
-    st.metric(
-        "Pending Balance Including GST",
-        rupees(due_final)
-    )
-
+    st.metric("Total Fee", rupees(total_fee))
+    st.metric("Amount Paid", rupees(paid_final))
+    st.metric("Pending Balance", rupees(due_final))
     if gst_enabled:
-
-        st.divider()
-
-        st.subheader("GST Calculation")
-
-        st.metric(
-            "Taxable Fee",
-            rupees(total_taxable)
-        )
-
-        st.metric(
-            "Total GST",
-            rupees(total_gst)
-        )
-
+        st.metric("Taxable Fee", rupees(total_taxable))
+        st.metric("Total GST", rupees(total_gst))
         if same_state:
-
             c1, c2 = st.columns(2)
-
             c1.metric("CGST", rupees(total_cgst))
             c2.metric("SGST", rupees(total_sgst))
-
         else:
-
-            st.metric(
-                "IGST",
-                rupees(total_gst)
-            )
+            st.metric("IGST", rupees(total_gst))
 
     pay_amount = due_final
     paid_record = paid_final
     due_record = due_final
 
-    # -------------------------------------------------
-    # COACHING RECEIPT TEXT
-    # -------------------------------------------------
-
     lines = [
-        f"*{business_display.upper()} — FEE RECEIPT*",
-        f"Receipt No: {receipt_id}",
-        f"Date: {today}"
+        f"*{business_display.upper()} — FEE DOCUMENT*",
+        f"Document: {gst_profile['document_type']}",
+        f"Document No: {gst_profile['invoice_number'] or 'Internal reference only'}",
+        f"Receipt Reference: {reference}",
+        f"Date: {today}",
     ]
-
-    if gst_enabled:
-
+    if registered:
         lines.extend([
-            f"GSTIN: {gstin}",
-            f"Institute State: {supplier_state}",
-            f"Place of Supply: {place_state}"
+            f"GSTIN: {gst_profile['gstin']}",
+            f"Supplier Address: {gst_profile['supplier_address']}",
+            f"Institute State: {gst_profile['supplier_state']}",
+            f"Place of Supply: {gst_profile['place_state']}",
         ])
-
+        if gst_profile["customer_address"]:
+            lines.append(f"Student / Customer Address: {gst_profile['customer_address']}")
+        if gst_profile["customer_gstin"]:
+            lines.append(f"Customer GSTIN: {gst_profile['customer_gstin']}")
     if person_display:
         lines.append(f"Student: {person_display}")
-
     if batch_name.strip():
         lines.append(f"Batch: {batch_name.strip()}")
-
     if fee_month.strip():
         lines.append(f"Period: {fee_month.strip()}")
 
     lines.append("------------------------")
-
     if gst_enabled:
-
-        add_gst_section(
-            lines,
-            "PAID FEE TAX BREAKUP",
-            paid_result,
-            gst_rate,
-            same_state
-        )
-
-        lines.append(
-            f"*Paid Including GST: {rupees(paid_final)}*"
-        )
-
-        add_gst_section(
-            lines,
-            "PENDING FEE TAX BREAKUP",
-            due_result,
-            gst_rate,
-            same_state
-        )
-
-        lines.append(
-            f"*Pending Including GST: {rupees(due_final)}*"
-        )
-
-        lines.append(
-            f"Total GST: {rupees(total_gst)}"
-        )
-
+        lines.extend([
+            f"SAC: {sac or 'Not entered'}",
+            f"GST Rate: {display_rate(rate)}",
+        ])
+        if custom_rate:
+            lines.append(f"Custom-rate verification note: {custom_reason}")
+        lines.extend(["*PAID AMOUNT TAX BREAKUP*", f"Taxable Value: {rupees(paid_result['base'])}"])
+        lines.extend(tax_breakup_lines(paid_result, rate, same_state))
+        lines.append(f"GST on paid amount: {rupees(paid_result['tax'])}")
+        lines.append(f"*Paid Including GST: {rupees(paid_final)}*")
+        lines.extend(["", "*PENDING AMOUNT TAX BREAKUP*", f"Taxable Value: {rupees(due_result['base'])}"])
+        lines.extend(tax_breakup_lines(due_result, rate, same_state))
+        lines.append(f"GST on pending amount: {rupees(due_result['tax'])}")
+        lines.append(f"*Pending Including GST: {rupees(due_final)}*")
+        lines.append(f"Total GST: {rupees(total_gst)}")
     else:
+        lines.append(f"Paid: {rupees(paid_final)}")
+        lines.append(f"Pending Due: {rupees(due_final)}")
 
-        lines.append(
-            f"Paid: {rupees(paid_final)}"
-        )
-
-        lines.append(
-            f"Pending Due: {rupees(due_final)}"
-        )
-
-    lines.append("------------------------")
-
-    lines.append(
-        f"*TOTAL FEE: {rupees(total_fee)}*"
-    )
-
-    if due_final == 0 and total_fee > 0:
+    lines.extend(["------------------------", f"*TOTAL FEE: {rupees(total_fee)}*"])
+    if due_final == ZERO and total_fee > ZERO:
         lines.append("Status: *PAID IN FULL*")
-
-    elif due_final > 0:
+    elif due_final > ZERO:
         lines.append("Status: *PARTIALLY PAID*")
-
     else:
         lines.append("Status: *NO PAYMENT RECORDED*")
 
+    if regular_taxable and (not sac or (custom_rate and (not custom_reason or not custom_confirmed))):
+        gst_profile["errors"].append(
+            "Enter SAC and complete custom-rate verification, if applicable."
+        )
+        gst_profile["valid"] = False
 
-# =====================================================
-# UPI PAYMENT LINK
-# =====================================================
 
-if upi.strip() and pay_amount > 0:
+# =========================================================
+# PAYMENT LINK
+# =========================================================
 
+if upi.strip() and pay_amount > ZERO:
     upi_link = (
         "upi://pay?"
         f"pa={urllib.parse.quote(upi.strip(), safe='@')}"
@@ -1036,211 +730,160 @@ if upi.strip() and pay_amount > 0:
         f"&am={pay_amount:.2f}"
         "&cu=INR"
     )
-
-    label = (
-        "Pay Pending Fee via UPI"
-        if not is_shop
-        else "Pay via UPI"
-    )
-
-    lines.append(
-        f"\n💳 {label}:\n{upi_link}"
-    )
-
+    label = "Pay Pending Fee via UPI" if not is_shop else "Pay via UPI"
+    lines.append(f"\n💳 {label}:\n{upi_link}")
 
 lines.append("\nMade with ParchiPay by DigiNebula")
-
 bill_text = "\n".join(lines)
 
 
-# =====================================================
-# RECEIPT VALIDATION
-# =====================================================
+# =========================================================
+# VALIDATION AND PREVIEW
+# =========================================================
 
-receipt_amount_valid = (
-    paid_record + due_record > 0
-)
+amount_valid = (paid_record + due_record) > ZERO
+items_valid = (not is_shop) or (len(items) > 0)
+gst_valid = bool(gst_profile["valid"])
 
-receipt_valid = (
-    receipt_amount_valid
-    and (not gst_enabled or gst_valid)
-)
+if is_shop and regular_taxable and item_validation_errors:
+    for error in item_validation_errors:
+        st.error(error)
 
-if not receipt_amount_valid:
-    st.info("Add an item or enter a fee amount to create a receipt.")
+custom_errors = []
+if is_shop and regular_taxable:
+    custom_errors = item_validation_errors
+elif not is_shop and regular_taxable:
+    if custom_rate and (not custom_reason or not custom_confirmed):
+        custom_errors.append("Custom GST rate requires a reason and verification confirmation.")
 
+receipt_valid = amount_valid and items_valid and gst_valid and not custom_errors
 
-# =====================================================
-# RECEIPT PREVIEW
-# =====================================================
+if not amount_valid:
+    st.info("Add at least one item or enter a fee amount greater than zero.")
+if is_shop and not items_valid:
+    st.info("Add at least one named item.")
+if not gst_valid:
+    st.warning("This document cannot be sent or saved until the GST profile errors are corrected.")
+if custom_errors:
+    st.warning("Complete the HSN/SAC and custom-rate checks before sending or saving.")
 
 st.divider()
-
 st.subheader("Receipt Preview")
+st.code(bill_text, language=None)
 
-st.code(
-    bill_text,
-    language=None
+if gst_profile["status"] == "Not GST registered":
+    st.caption("Non-GST document: ParchiPay has not added GST.")
+elif gst_profile["status"] == "Composition scheme":
+    st.caption("Bill of Supply mode: no GST is separately charged.")
+elif gst_profile.get("supply_type") == "Exempt / nil-rated / non-taxable supply":
+    st.caption("Bill of Supply mode: no GST is calculated for this selected treatment.")
+
+st.warning(
+    "Important: ParchiPay performs calculations and format checks only. "
+    "It does not verify GST registration status, HSN/SAC classification, "
+    "exemption eligibility, tax-rate legality, place-of-supply rules or "
+    "statutory invoice-number sequence. Verify these with the GST portal "
+    "and a qualified GST practitioner before issuing a legal GST document."
 )
 
 
-# =====================================================
-# WHATSAPP
-# =====================================================
+# =========================================================
+# WHATSAPP AND SAVE
+# =========================================================
 
 digits = get_phone(cust_phone)
-
 encoded_bill = urllib.parse.quote(bill_text)
-
-base = "https://api.whatsapp.com/send"
-
+wa_base = "https://api.whatsapp.com/send"
 wa_url = (
-    f"{base}?phone={digits}&text={encoded_bill}"
-    if digits
-    else f"{base}?text={encoded_bill}"
+    f"{wa_base}?phone={digits}&text={encoded_bill}"
+    if digits else f"{wa_base}?text={encoded_bill}"
 )
 
 st.divider()
-
 b1, b2 = st.columns(2)
-
 with b1:
-
     st.link_button(
         "📲 Send Receipt on WhatsApp",
         wa_url,
         use_container_width=True,
         type="primary",
-        disabled=not receipt_valid
+        disabled=not receipt_valid,
     )
-
 with b2:
-
     save_clicked = st.button(
         "💾 Save to Cloud History",
         use_container_width=True,
-        disabled=not receipt_valid
+        disabled=not receipt_valid,
     )
 
 
-# =====================================================
-# SAVE TO SUPABASE
-# =====================================================
+# =========================================================
+# SAVE TO EXISTING SUPABASE TABLE
+# =========================================================
 
 if save_clicked:
-
     if supabase is None:
-
         st.error(
-            "Add SUPABASE_URL and SUPABASE_KEY "
-            "in Streamlit App Settings → Secrets."
+            "Add SUPABASE_URL and SUPABASE_KEY in Streamlit App Settings → Secrets."
         )
-
     else:
-
         try:
-
             supabase.table("parchipay_records").insert({
-
-                "receipt_type": (
-                    "shop" if is_shop else "coaching"
-                ),
-
+                "receipt_type": "shop" if is_shop else "coaching",
                 "business_name": business_display,
-
                 "upi_id": upi.strip() or None,
-
                 "person_name": person_display or None,
-
                 "person_phone": digits or None,
-
                 "batch_or_period": batch_period_display or None,
-
                 "amount_paid": float(paid_record),
-
                 "amount_due": float(due_record),
-
-                "receipt_text": bill_text
-
+                "receipt_text": bill_text,
             }).execute()
 
-            st.success(
-                f"Receipt {receipt_id} saved successfully!"
+            st.success(f"Document {reference} saved successfully.")
+            st.info(
+                "The saved reference is an internal ParchiPay reference. "
+                "For registered GST documents, use and maintain the statutory "
+                "serial number entered above."
             )
-
-            # Create a new receipt number for the next receipt.
-            st.session_state[f"receipt_id_{mode_key}"] = (
-                str(uuid.uuid4()).upper()
+            st.session_state[f"receipt_reference_{mode_key}"] = (
+                str(uuid.uuid4()).split("-")[0].upper()
             )
-
-        except Exception as e:
-
-            st.error(
-                f"Could not save receipt: {e}"
-            )
+        except Exception as exc:
+            st.error(f"Could not save document: {exc}")
 
 
-# =====================================================
+# =========================================================
 # SAVED HISTORY
-# =====================================================
+# =========================================================
 
 if supabase is not None:
-
-    with st.expander(
-        "📜 View Saved History & Pending Dues"
-    ):
-
+    with st.expander("📜 View Saved History & Pending Dues"):
         default_search = (
             business_display
-            if business_display not in [
-                "My Store",
-                "Coaching Institute"
-            ]
+            if business_display not in ["My Store", "Coaching Institute"]
             else ""
         )
-
-        search_biz = st.text_input(
+        search_business = st.text_input(
             "Enter your exact Shop or Coaching Name",
-            value=default_search
+            value=default_search,
         )
-
-        if search_biz.strip():
-
+        if search_business.strip():
             try:
-
-                res = (
+                response = (
                     supabase.table("parchipay_records")
                     .select(
                         "created_at, receipt_type, person_name, "
                         "batch_or_period, amount_paid, amount_due"
                     )
-                    .eq(
-                        "business_name",
-                        search_biz.strip()
-                    )
-                    .order(
-                        "created_at",
-                        desc=True
-                    )
+                    .eq("business_name", search_business.strip())
+                    .order("created_at", desc=True)
                     .limit(20)
                     .execute()
                 )
-
-                if res.data:
-
-                    st.dataframe(
-                        res.data,
-                        use_container_width=True
-                    )
-
+                if response.data:
+                    st.dataframe(response.data, use_container_width=True)
                 else:
-
-                    st.caption(
-                        "No records found for this business name."
-                    )
-
-            except Exception as e:
-
-                st.error(
-                    f"Could not load history: {e}"
-                )
+                    st.caption("No records found for this business name.")
+            except Exception as exc:
+                st.error(f"Could not load history: {exc}")
