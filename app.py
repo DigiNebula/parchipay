@@ -23,7 +23,7 @@ def init_supabase():
 
 supabase = init_supabase()
 
-st.image("ParchiPay Web Icon.png", width=90)
+st.image("ParchiPay Web Icon.png", width=200)
 st.title("ParchiPay")
 st.caption("Instant WhatsApp bills & coaching fee receipts with UPI pay links — by DigiNebula.")
 
