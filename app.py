@@ -6,7 +6,7 @@ from supabase import create_client
 
 st.set_page_config(
     page_title="ParchiPay by DigiNebula — WhatsApp Bill & Fee Receipt Maker",
-    page_icon="ParchiPay WhatsApp Receipt Logo.png",
+    page_icon="ParchiPay Web Icon.png",
     layout="centered"
 )
 
@@ -23,7 +23,7 @@ def init_supabase():
 
 supabase = init_supabase()
 
-st.image("ParchiPay WhatsApp Receipt Logo.png", width=90)
+st.image("ParchiPay Web Icon.png", width=90)
 st.title("ParchiPay")
 st.caption("Instant WhatsApp bills & coaching fee receipts with UPI pay links — by DigiNebula.")
 
