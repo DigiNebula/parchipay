@@ -42,18 +42,21 @@ STATES = {
 
 
 # =========================================================
-# SUPABASE
+# SUPABASE — SESSION-SCOPED CLIENT
 # =========================================================
 
-@st.cache_resource
 def init_supabase():
-    try:
-        return create_client(
-            st.secrets["SUPABASE_URL"],
-            st.secrets["SUPABASE_KEY"],
-        )
-    except Exception:
-        return None
+    if "parchipay_supabase" not in st.session_state:
+        try:
+            st.session_state.parchipay_supabase = create_client(
+                st.secrets["SUPABASE_URL"],
+                st.secrets["SUPABASE_KEY"],
+            )
+        except Exception as exc:
+            st.error(f"Supabase connection failed: {exc}")
+            return None
+
+    return st.session_state.parchipay_supabase
 
 
 supabase = init_supabase()
@@ -353,6 +356,237 @@ def new_reference(mode_key):
     if key not in st.session_state:
         st.session_state[key] = str(uuid.uuid4()).split("-")[0].upper()
     return st.session_state[key]
+
+
+# =========================================================
+# AUTHENTICATION — PARCHIPAY V2
+# =========================================================
+
+def set_authenticated_user(user):
+    if user is None:
+        return False
+
+    st.session_state["auth_user_id"] = str(user.id)
+    st.session_state["auth_email"] = user.email or ""
+    st.session_state.pop("pending_signup_email", None)
+    return True
+
+
+def authentication_screen():
+
+    st.title("ParchiPay Account")
+    st.caption("Secure access to your billing and receipt workspace.")
+
+    # -----------------------------------------------------
+    # EMAIL OTP VERIFICATION
+    # -----------------------------------------------------
+
+    pending_email = st.session_state.get("pending_signup_email")
+
+    if pending_email:
+        st.subheader("Verify your email")
+
+        st.info(f"Enter the six-digit code sent to {pending_email}.")
+
+        with st.form("verify_email_form"):
+            otp = st.text_input(
+                "Six-digit email OTP",
+                max_chars=6,
+            ).strip()
+
+            verify_clicked = st.form_submit_button(
+                "Verify Email",
+                use_container_width=True,
+            )
+
+        if verify_clicked:
+            if not re.fullmatch(r"[0-9]{6}", otp):
+                st.error("Enter a valid six-digit OTP.")
+            else:
+                try:
+                    response = supabase.auth.verify_otp({
+                        "email": pending_email,
+                        "token": otp,
+                        "type": "signup",
+                    })
+
+                    if response.user:
+                        if set_authenticated_user(response.user):
+                            st.success("Email verified successfully.")
+                            st.rerun()
+                        else:
+                            st.error("Could not establish your account session.")
+                    else:
+                        st.error("Email verification failed. Please try again.")
+
+                except Exception:
+                    st.error(
+                        "OTP verification failed. Check the code and expiry."
+                    )
+
+        if st.button("Resend Verification OTP"):
+            try:
+                supabase.auth.resend({
+                    "type": "signup",
+                    "email": pending_email,
+                })
+                st.success("A new verification code has been requested.")
+            except Exception:
+                st.error("Could not resend the OTP. Please try again.")
+
+        if st.button("Back to Login"):
+            st.session_state.pop("pending_signup_email", None)
+            st.rerun()
+
+        return
+
+    # -----------------------------------------------------
+    # REGISTRATION AND LOGIN
+    # -----------------------------------------------------
+
+    register_tab, login_tab = st.tabs([
+        "Create Account",
+        "Login",
+    ])
+
+    with register_tab:
+        st.subheader("Create your ParchiPay account")
+
+        with st.form("registration_form"):
+            reg_email = st.text_input("Email Address")
+            reg_password = st.text_input(
+                "Password",
+                type="password",
+            )
+            confirm_password = st.text_input(
+                "Confirm Password",
+                type="password",
+            )
+
+            register_clicked = st.form_submit_button(
+                "Create Account",
+                use_container_width=True,
+            )
+
+        if register_clicked:
+            email = reg_email.strip().lower()
+
+            if not email or not re.fullmatch(
+                r"[^@\s]+@[^@\s]+\.[^@\s]+",
+                email,
+            ):
+                st.error("Enter a valid email address.")
+
+            elif len(reg_password) < 8:
+                st.error("Password must contain at least 8 characters.")
+
+            elif reg_password != confirm_password:
+                st.error("Passwords do not match.")
+
+            else:
+                try:
+                    response = supabase.auth.sign_up({
+                        "email": email,
+                        "password": reg_password,
+                    })
+
+                    if response.session and response.user:
+                        set_authenticated_user(response.user)
+                        st.success("Account created successfully.")
+                        st.rerun()
+
+                    elif response.user:
+                        st.session_state["pending_signup_email"] = email
+                        st.success(
+                            "Account created. Verify your email using the OTP."
+                        )
+                        st.rerun()
+
+                    else:
+                        st.error("Account registration could not be completed.")
+
+                except Exception:
+                    st.error(
+                        "Registration failed. The email may already be registered "
+                        "or the password may not meet Supabase requirements."
+                    )
+
+    with login_tab:
+        st.subheader("Login to ParchiPay")
+
+        with st.form("login_form"):
+            login_email = st.text_input("Email Address", key="login_email")
+            login_password = st.text_input(
+                "Password",
+                type="password",
+                key="login_password",
+            )
+
+            login_clicked = st.form_submit_button(
+                "Login",
+                use_container_width=True,
+            )
+
+        if login_clicked:
+            try:
+                response = supabase.auth.sign_in_with_password({
+                    "email": login_email.strip().lower(),
+                    "password": login_password,
+                })
+
+                if response.user and set_authenticated_user(response.user):
+                    st.success("Login successful.")
+                    st.rerun()
+                else:
+                    st.error("Login could not be completed.")
+
+            except Exception:
+                st.error(
+                    "Login failed. Check your email and password, "
+                    "and verify your email address."
+                )
+
+
+# ---------------------------------------------------------
+# AUTHENTICATION GATE
+# ---------------------------------------------------------
+
+if supabase is None:
+    st.error("ParchiPay cannot connect to Supabase.")
+    st.stop()
+
+# Verify the actual Supabase session on every rerun.
+try:
+    auth_response = supabase.auth.get_user()
+    authenticated_user = auth_response.user
+except Exception:
+    authenticated_user = None
+
+if authenticated_user is None:
+    st.session_state.pop("auth_user_id", None)
+    st.session_state.pop("auth_email", None)
+
+    authentication_screen()
+    st.stop()
+
+set_authenticated_user(authenticated_user)
+
+st.sidebar.subheader("My Account")
+st.sidebar.write(
+    st.session_state.get("auth_email", "")
+)
+
+if st.sidebar.button("Logout", use_container_width=True):
+    try:
+        supabase.auth.sign_out()
+    except Exception:
+        pass
+
+    st.session_state.pop("auth_user_id", None)
+    st.session_state.pop("auth_email", None)
+    st.session_state.pop("pending_signup_email", None)
+    st.rerun()
+
 
 
 # =========================================================
@@ -943,6 +1177,7 @@ if save_clicked:
     else:
         try:
             supabase.table("parchipay_records").insert({
+                "user_id": st.session_state["auth_user_id"],
                 "receipt_type": "shop" if is_shop else "coaching",
                 "business_name": business_display,
                 "upi_id": upi.strip() or None,
@@ -990,6 +1225,7 @@ if supabase is not None:
                         "created_at, receipt_type, person_name, "
                         "batch_or_period, amount_paid, amount_due"
                     )
+                    .eq("user_id", st.session_state["auth_user_id"])
                     .eq("business_name", search_business.strip())
                     .order("created_at", desc=True)
                     .limit(20)
