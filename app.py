@@ -53,8 +53,11 @@ def init_supabase():
                 st.secrets["SUPABASE_URL"],
                 st.secrets["SUPABASE_KEY"],
             )
-        except Exception as exc:
-            st.error(f"Supabase connection failed: {exc}")
+        except Exception:
+            st.error(
+                "Unable to connect to ParchiPay services. "
+                "Please try again later."
+            )
             return None
 
     return st.session_state.parchipay_supabase
@@ -363,9 +366,12 @@ def new_reference(mode_key):
 # ACCOUNT DELETION — EDGE FUNCTION HELPERS
 # =========================================================
 
+SUPABASE_URL = st.secrets.get("SUPABASE_URL", "").rstrip("/")
+
 DELETION_OTP_URL = (
-    st.secrets["SUPABASE_URL"].rstrip("/")
-    + "/functions/v1/parchipay-deletion-otp"
+    f"{SUPABASE_URL}/functions/v1/parchipay-deletion-otp"
+    if SUPABASE_URL
+    else ""
 )
 
 
@@ -373,10 +379,16 @@ def call_deletion_otp(action, payload):
     """Call the authenticated account-deletion OTP Edge Function."""
 
     try:
+        if not DELETION_OTP_URL:
+            return False, {
+                "error": "Account-deletion service is not configured."
+            }
         session = supabase.auth.get_session()
 
         if not session or not session.access_token:
-            return False, {"error": "Your session has expired. Please log in again."}
+            return False, {
+                "error": "Your session has expired. Please log in again."
+            }
 
         headers = {
             "Authorization": f"Bearer {session.access_token}",
@@ -396,38 +408,58 @@ def call_deletion_otp(action, payload):
         except ValueError:
             result = {}
 
-        if response.ok and result.get("success"):
+        if not isinstance(result, dict):
+            result = {}
+
+        if response.ok and result.get("success") is True:
             return True, result
 
-        return False, result or {
-            "error": f"Request failed with status {response.status_code}."
+        return False, {
+            "error": f"Account-deletion service returned HTTP {response.status_code}.",
+            "http_status": response.status_code,
         }
 
     except requests.Timeout:
-        return False, {"error": "Request timed out. Please check your connection."}
+        return False, {
+            "error": "Request timed out. Please check your connection."
+        }
+
+    except requests.RequestException:
+        return False, {
+            "error": "Could not contact the account-deletion service."
+        }
+
     except Exception:
-        return False, {"error": "Could not contact the account-deletion service."}
+        return False, {
+            "error": "An unexpected account-deletion service error occurred."
+        }
 
 
 # =========================================================
 # AUTHENTICATION — PARCHIPAY V2
 # =========================================================
 
+
 def set_authenticated_user(user):
     if user is None:
         return False
 
-    st.session_state["auth_user_id"] = str(user.id)
+    new_user_id = str(user.id)
+    previous_user_id = st.session_state.get("auth_user_id")
+
+    if previous_user_id and previous_user_id != new_user_id:
+        st.session_state.pop("deletion_password_verified_user", None)
+        st.session_state.pop("deletion_password_verified_expires_at", None)
+        st.session_state.pop("deletion_challenge_id", None)
+        st.session_state.pop("deletion_challenge_expires_at", None)
+
+    st.session_state["auth_user_id"] = new_user_id
     st.session_state["auth_email"] = user.email or ""
     st.session_state.pop("pending_signup_email", None)
     return True
 
 
 def authentication_screen():
-
-    st.title("ParchiPay Account")
-    st.caption("Secure access to your billing and receipt workspace.")
-
     # -----------------------------------------------------
     # EMAIL OTP VERIFICATION
     # -----------------------------------------------------
@@ -490,6 +522,7 @@ def authentication_screen():
             st.rerun()
 
         return
+        
 
     # -----------------------------------------------------
     # REGISTRATION AND LOGIN
@@ -616,6 +649,10 @@ except Exception:
 if authenticated_user is None:
     st.session_state.pop("auth_user_id", None)
     st.session_state.pop("auth_email", None)
+    st.session_state.pop("deletion_password_verified_user", None)
+    st.session_state.pop("deletion_password_verified_expires_at", None)
+    st.session_state.pop("deletion_challenge_id", None)
+    st.session_state.pop("deletion_challenge_expires_at", None)
 
     authentication_screen()
     st.stop()
@@ -626,6 +663,21 @@ st.sidebar.subheader("My Account")
 st.sidebar.write(
     st.session_state.get("auth_email", "")
 )
+if st.sidebar.button("Logout", use_container_width=True):
+    try:
+        supabase.auth.sign_out()
+    except Exception:
+        pass
+
+    st.session_state.pop("auth_user_id", None)
+    st.session_state.pop("auth_email", None)
+    st.session_state.pop("pending_signup_email", None)
+    st.session_state.pop("deletion_password_verified_user", None)
+    st.session_state.pop("deletion_password_verified_expires_at", None)
+    st.session_state.pop("deletion_challenge_id", None)
+    st.session_state.pop("deletion_challenge_expires_at", None)
+
+    st.rerun()
 
 
 # =========================================================
@@ -633,6 +685,8 @@ st.sidebar.write(
 # =========================================================
 
 with st.sidebar.expander("Account Deletion"):
+
+    current_user_id = st.session_state["auth_user_id"]
 
     st.warning(
         "Account deletion requires password verification, "
@@ -644,43 +698,147 @@ with st.sidebar.expander("Account Deletion"):
         "A deletion request will first be reviewed."
     )
 
-    with st.form("deletion_send_otp_form"):
-        deletion_password = st.text_input(
+    # -----------------------------------------------------
+    # STAGE 1 — PASSWORD VERIFICATION
+    # -----------------------------------------------------
+
+    st.subheader("Step 1: Verify Password")
+
+    with st.form("deletion_verify_password_form"):
+        deletion_password_verify = st.text_input(
             "Current account password",
             type="password",
+            key="deletion_password_verify_input",
         )
 
-        send_deletion_otp = st.form_submit_button(
-            "Verify Password & Send OTP",
+        verify_password_clicked = st.form_submit_button(
+            "Verify Password",
             use_container_width=True,
         )
 
-    if send_deletion_otp:
-        if not deletion_password:
+    if verify_password_clicked:
+        if not deletion_password_verify:
             st.error("Enter your current password.")
         else:
-            with st.spinner("Verifying password and sending OTP..."):
+            with st.spinner("Verifying account password..."):
                 success, result = call_deletion_otp(
-                    "send",
-                    {"password": deletion_password},
+                    "check_password",
+                    {"password": deletion_password_verify},
                 )
 
             if success:
-                st.session_state["deletion_challenge_id"] = (
-                    result["challenge_id"]
+                st.session_state["deletion_password_verified_user"] = (
+                    current_user_id
                 )
-                st.success("OTP sent to your registered email.")
-                st.info("The OTP expires in 3 minutes.")
+                st.session_state["deletion_password_verified_expires_at"] = (
+                    datetime.now().timestamp() + 300
+                )
+                st.success("Password verified successfully.")
             else:
+                st.session_state.pop(
+                    "deletion_password_verified_user", None
+                )
+                st.session_state.pop(
+                    "deletion_password_verified_expires_at", None
+                )
                 st.error(
-                    result.get("error", "Could not send the OTP.")
+                    result.get(
+                        "message",
+                        result.get("error", "Password verification failed."),
+                    )
                 )
 
+   
+    
+    password_verified = (
+        st.session_state.get("deletion_password_verified_user")
+        == current_user_id
+        and datetime.now().timestamp()
+        < st.session_state.get(
+            "deletion_password_verified_expires_at", 0
+        )
+    )
+
+    if not password_verified:
+        st.session_state.pop("deletion_password_verified_user", None)
+        st.session_state.pop(
+            "deletion_password_verified_expires_at", None
+        )
+
+    if password_verified:
+        st.success("Password verification completed.")
+
+        # -------------------------------------------------
+        # STAGE 2 — SEND OTP
+        # -------------------------------------------------
+
+        st.divider()
+        st.subheader("Step 2: Send Email OTP")
+
+        st.info(
+            "Enter your password again. The server will verify it "
+            "before creating and sending your OTP."
+        )
+
+        with st.form("deletion_send_otp_form"):
+            deletion_password_send = st.text_input(
+                "Confirm account password",
+                type="password",
+                key="deletion_password_send_input",
+            )
+
+            send_deletion_otp = st.form_submit_button(
+                "Send OTP",
+                use_container_width=True,
+            )
+
+        if send_deletion_otp:
+            if not deletion_password_send:
+                st.error("Enter your current password.")
+            else:
+                with st.spinner("Verifying password and sending OTP..."):
+                    success, result = call_deletion_otp(
+                        "send",
+                        {"password": deletion_password_send},
+                    )
+
+                if success and result.get("challenge_id"):
+                    st.session_state["deletion_challenge_id"] = (
+                        result["challenge_id"]
+                    )
+                    st.session_state["deletion_challenge_expires_at"] = (
+                        datetime.now().timestamp() + 180
+                    )
+                    st.success("OTP sent to your registered email.")
+                    st.info("The OTP expires in 3 minutes.")
+                else:
+                    st.error(
+                        result.get(
+                            "message",
+                            result.get("error", "Could not send the OTP."),
+                        )
+                    )
+
+
+
+    # -----------------------------------------------------
+    # STAGE 3 — VERIFY OTP AND SUBMIT REQUEST
+    # -----------------------------------------------------
+
     challenge_id = st.session_state.get("deletion_challenge_id")
+    expires_at = st.session_state.get("deletion_challenge_expires_at")
+
+    if challenge_id and (
+        not expires_at or datetime.now().timestamp() >= expires_at
+    ):
+        st.session_state.pop("deletion_challenge_id", None)
+        st.session_state.pop("deletion_challenge_expires_at", None)
+        challenge_id = None
+        st.warning("OTP expired. Please request a new OTP.")
 
     if challenge_id:
         st.divider()
-        st.subheader("Verify Deletion OTP")
+        st.subheader("Step 3: Verify Deletion OTP")
 
         with st.form("deletion_verify_otp_form"):
             deletion_otp = st.text_input(
@@ -713,91 +871,25 @@ with st.sidebar.expander("Account Deletion"):
                     )
 
                 if success:
+                    st.session_state.pop("deletion_challenge_id", None)
+                    st.session_state.pop("deletion_challenge_expires_at", None)
                     st.session_state.pop(
-                        "deletion_challenge_id", None
+                        "deletion_password_verified_user", None
                     )
                     st.success(
                         result.get(
                             "message",
-                            "Deletion request submitted."
+                            "Deletion request submitted.",
                         )
                     )
                     st.rerun()
                 else:
                     st.error(
                         result.get(
-                            "error",
-                            "OTP verification failed."
+                            "message",
+                            result.get("error", "OTP verification failed."),
                         )
                     )
-
-    st.divider()
-    st.subheader("Your Deletion Requests")
-
-    try:
-        deletion_requests = (
-            supabase.table("parchipay_deletion_requests")
-            .select("id,status,requested_at,reviewed_at,completed_at")
-            .eq("user_id", st.session_state["auth_user_id"])
-            .order("requested_at", desc=True)
-            .limit(10)
-            .execute()
-        )
-
-        if deletion_requests.data:
-            for request in deletion_requests.data:
-                st.write(f"**Request:** `{request['id']}`")
-                st.write(f"**Status:** {request['status']}")
-                st.write(f"**Submitted:** {request['requested_at']}")
-
-                if request["reviewed_at"]:
-                    st.write(f"**Reviewed:** {request['reviewed_at']}")
-
-                if request["completed_at"]:
-                    st.write(f"**Completed:** {request['completed_at']}")
-
-                if request["status"] == "requested":
-                    if st.button(
-                        "Cancel this request",
-                        key=f"cancel_deletion_{request['id']}",
-                        use_container_width=True,
-                    ):
-                        try:
-                            (
-                                supabase.table("parchipay_deletion_requests")
-                                .update({"status": "cancelled"})
-                                .eq("id", request["id"])
-                                .eq("user_id", st.session_state["auth_user_id"])
-                                .eq("status", "requested")
-                                .execute()
-                            )
-                            st.success("Cancellation submitted.")
-                            st.rerun()
-                        except Exception:
-                            st.error("Could not cancel this request.")
-
-                st.divider()
-        else:
-            st.caption("You have no deletion requests.")
-
-    except Exception:
-        st.error(
-            "Could not load deletion requests. "
-            "Check the table permissions and RLS policies."
-        )
-
-
-if st.sidebar.button("Logout", use_container_width=True):
-    try:
-        supabase.auth.sign_out()
-    except Exception:
-        pass
-
-    st.session_state.pop("auth_user_id", None)
-    st.session_state.pop("auth_email", None)
-    st.session_state.pop("pending_signup_email", None)
-    st.rerun()
-
 
 
 # =========================================================
@@ -1296,8 +1388,8 @@ receipt_valid = amount_valid and items_valid and (
 
 # Keep the review result inside the saved WhatsApp text / history record.
 bill_text += (
-    f"\\n\\nParchiPay Review Status: {document_status}"
-    f"\\nReview Note: {status_reason}"
+    f"\n\nParchiPay Review Status: {document_status}"
+    f"\nReview Note: {status_reason}"
 )
 
 if not amount_valid:
@@ -1409,8 +1501,10 @@ if save_clicked:
             st.session_state[f"receipt_reference_{mode_key}"] = (
                 str(uuid.uuid4()).split("-")[0].upper()
             )
-        except Exception as exc:
-            st.error(f"Could not save document: {exc}")
+        except Exception:
+            st.error(
+                "Could not save the document. Please try again later."
+            )
 
 
 # =========================================================
@@ -1446,5 +1540,7 @@ if supabase is not None:
                     st.dataframe(response.data, use_container_width=True)
                 else:
                     st.caption("No records found for this business name.")
-            except Exception as exc:
-                st.error(f"Could not load history: {exc}")
+            except Exception:
+                st.error(
+                    "Could not load history. Please try again later."
+                )
