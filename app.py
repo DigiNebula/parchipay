@@ -1,3 +1,4 @@
+import requests
 import re
 import uuid
 import urllib.parse
@@ -359,6 +360,56 @@ def new_reference(mode_key):
 
 
 # =========================================================
+# ACCOUNT DELETION — EDGE FUNCTION HELPERS
+# =========================================================
+
+DELETION_OTP_URL = (
+    st.secrets["SUPABASE_URL"].rstrip("/")
+    + "/functions/v1/parchipay-deletion-otp"
+)
+
+
+def call_deletion_otp(action, payload):
+    """Call the authenticated account-deletion OTP Edge Function."""
+
+    try:
+        session = supabase.auth.get_session()
+
+        if not session or not session.access_token:
+            return False, {"error": "Your session has expired. Please log in again."}
+
+        headers = {
+            "Authorization": f"Bearer {session.access_token}",
+            "apikey": st.secrets["SUPABASE_KEY"],
+            "Content-Type": "application/json",
+        }
+
+        response = requests.post(
+            DELETION_OTP_URL,
+            headers=headers,
+            json={"action": action, **payload},
+            timeout=25,
+        )
+
+        try:
+            result = response.json()
+        except ValueError:
+            result = {}
+
+        if response.ok and result.get("success"):
+            return True, result
+
+        return False, result or {
+            "error": f"Request failed with status {response.status_code}."
+        }
+
+    except requests.Timeout:
+        return False, {"error": "Request timed out. Please check your connection."}
+    except Exception:
+        return False, {"error": "Could not contact the account-deletion service."}
+
+
+# =========================================================
 # AUTHENTICATION — PARCHIPAY V2
 # =========================================================
 
@@ -575,6 +626,166 @@ st.sidebar.subheader("My Account")
 st.sidebar.write(
     st.session_state.get("auth_email", "")
 )
+
+
+# =========================================================
+# ACCOUNT DELETION — USER INTERFACE
+# =========================================================
+
+with st.sidebar.expander("Account Deletion"):
+
+    st.warning(
+        "Account deletion requires password verification, "
+        "email OTP verification and admin review."
+    )
+
+    st.caption(
+        "Your account will not be deleted immediately. "
+        "A deletion request will first be reviewed."
+    )
+
+    with st.form("deletion_send_otp_form"):
+        deletion_password = st.text_input(
+            "Current account password",
+            type="password",
+        )
+
+        send_deletion_otp = st.form_submit_button(
+            "Verify Password & Send OTP",
+            use_container_width=True,
+        )
+
+    if send_deletion_otp:
+        if not deletion_password:
+            st.error("Enter your current password.")
+        else:
+            with st.spinner("Verifying password and sending OTP..."):
+                success, result = call_deletion_otp(
+                    "send",
+                    {"password": deletion_password},
+                )
+
+            if success:
+                st.session_state["deletion_challenge_id"] = (
+                    result["challenge_id"]
+                )
+                st.success("OTP sent to your registered email.")
+                st.info("The OTP expires in 3 minutes.")
+            else:
+                st.error(
+                    result.get("error", "Could not send the OTP.")
+                )
+
+    challenge_id = st.session_state.get("deletion_challenge_id")
+
+    if challenge_id:
+        st.divider()
+        st.subheader("Verify Deletion OTP")
+
+        with st.form("deletion_verify_otp_form"):
+            deletion_otp = st.text_input(
+                "Six-digit email OTP",
+                max_chars=6,
+            ).strip()
+
+            deletion_note = st.text_area(
+                "Optional reason for deletion",
+                max_chars=1000,
+            )
+
+            verify_deletion_otp = st.form_submit_button(
+                "Verify OTP & Submit Request",
+                use_container_width=True,
+            )
+
+        if verify_deletion_otp:
+            if not re.fullmatch(r"[0-9]{6}", deletion_otp):
+                st.error("Enter a valid six-digit OTP.")
+            else:
+                with st.spinner("Verifying OTP..."):
+                    success, result = call_deletion_otp(
+                        "verify",
+                        {
+                            "challenge_id": challenge_id,
+                            "otp": deletion_otp,
+                            "user_note": deletion_note,
+                        },
+                    )
+
+                if success:
+                    st.session_state.pop(
+                        "deletion_challenge_id", None
+                    )
+                    st.success(
+                        result.get(
+                            "message",
+                            "Deletion request submitted."
+                        )
+                    )
+                    st.rerun()
+                else:
+                    st.error(
+                        result.get(
+                            "error",
+                            "OTP verification failed."
+                        )
+                    )
+
+    st.divider()
+    st.subheader("Your Deletion Requests")
+
+    try:
+        deletion_requests = (
+            supabase.table("parchipay_deletion_requests")
+            .select("id,status,requested_at,reviewed_at,completed_at")
+            .eq("user_id", st.session_state["auth_user_id"])
+            .order("requested_at", desc=True)
+            .limit(10)
+            .execute()
+        )
+
+        if deletion_requests.data:
+            for request in deletion_requests.data:
+                st.write(f"**Request:** `{request['id']}`")
+                st.write(f"**Status:** {request['status']}")
+                st.write(f"**Submitted:** {request['requested_at']}")
+
+                if request["reviewed_at"]:
+                    st.write(f"**Reviewed:** {request['reviewed_at']}")
+
+                if request["completed_at"]:
+                    st.write(f"**Completed:** {request['completed_at']}")
+
+                if request["status"] == "requested":
+                    if st.button(
+                        "Cancel this request",
+                        key=f"cancel_deletion_{request['id']}",
+                        use_container_width=True,
+                    ):
+                        try:
+                            (
+                                supabase.table("parchipay_deletion_requests")
+                                .update({"status": "cancelled"})
+                                .eq("id", request["id"])
+                                .eq("user_id", st.session_state["auth_user_id"])
+                                .eq("status", "requested")
+                                .execute()
+                            )
+                            st.success("Cancellation submitted.")
+                            st.rerun()
+                        except Exception:
+                            st.error("Could not cancel this request.")
+
+                st.divider()
+        else:
+            st.caption("You have no deletion requests.")
+
+    except Exception:
+        st.error(
+            "Could not load deletion requests. "
+            "Check the table permissions and RLS policies."
+        )
+
 
 if st.sidebar.button("Logout", use_container_width=True):
     try:
