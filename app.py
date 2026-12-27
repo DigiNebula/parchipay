@@ -1591,6 +1591,14 @@ if is_shop:
     paid_record = money(paid_input)
     due_record = money(max(ZERO, grand_total - paid_record))
 
+    # Keep shared PDF fields defined for Shop and Coaching modes.
+    # Shop item GST is already calculated per item; these payment-level
+    # values are only used by the shared PDF payload and are not a tax split.
+    paid_result = no_gst_result(paid_record)
+    due_result = no_gst_result(due_record)
+    paid_final = paid_record
+    due_final = due_record
+
     st.metric("Amount Paid", rupees(paid_record))
     st.metric("Balance Due", rupees(due_record))
 
