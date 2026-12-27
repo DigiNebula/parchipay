@@ -4,8 +4,18 @@ import html as html_lib
 import base64
 import uuid
 import urllib.parse
+from io import BytesIO
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_RIGHT
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+)
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -79,6 +89,214 @@ def money(value):
 
 def rupees(value):
     return f"₹{money(value):,.2f}"
+
+
+def make_invoice_pdf(data):
+    """Build a real A4 PDF invoice/receipt from the current bill data."""
+    buffer = BytesIO()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=16 * mm,
+        leftMargin=16 * mm,
+        topMargin=15 * mm,
+        bottomMargin=16 * mm,
+        title=f"{data['document_title']} - {data['reference']}",
+        author="ParchiPay by DigiNebula",
+    )
+
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        name="PPBrand", parent=styles["Title"], fontName="Helvetica-Bold",
+        fontSize=19, leading=23, alignment=0, textColor=colors.HexColor("#14213d"),
+        spaceAfter=3,
+    ))
+    styles.add(ParagraphStyle(
+        name="PPSub", parent=styles["Normal"], fontSize=8, leading=11,
+        textColor=colors.HexColor("#64748b"),
+    ))
+    styles.add(ParagraphStyle(
+        name="PPSection", parent=styles["Heading3"], fontSize=9, leading=12,
+        textColor=colors.HexColor("#334155"), spaceBefore=9, spaceAfter=5,
+    ))
+    styles.add(ParagraphStyle(
+        name="PPCell", parent=styles["Normal"], fontSize=7.5, leading=10,
+        wordWrap="CJK",
+    ))
+    styles.add(ParagraphStyle(
+        name="PPCellRight", parent=styles["PPCell"], alignment=TA_RIGHT,
+    ))
+    styles.add(ParagraphStyle(
+        name="PPStatus", parent=styles["Normal"], fontSize=9, leading=12,
+        textColor=colors.HexColor("#0f766e"), alignment=TA_CENTER,
+    ))
+
+    def safe(value):
+        # ReportLab's built-in Helvetica fonts are not full Unicode fonts.
+        # Keep the PDF generation reliable for names entered in common scripts.
+        text = str(value if value is not None else "")
+        text = text.replace("₹", "INR ").replace("—", "-").replace("–", "-")
+        text = text.replace("’", "'").replace("“", '"').replace("”", '"')
+        # The built-in PDF fonts are not full Unicode fonts; replace any
+        # remaining unsupported glyphs instead of failing PDF creation.
+        text = text.encode("latin-1", "replace").decode("latin-1")
+        return html_lib.escape(text)
+
+    def cell(value, right=False):
+        return Paragraph(safe(value), styles["PPCellRight"] if right else styles["PPCell"])
+
+    story = []
+    heading = Table([
+        [
+            [Paragraph(safe(data["business_display"] or "Business"), styles["PPBrand"]),
+             Paragraph("Prepared with ParchiPay by DigiNebula", styles["PPSub"])],
+            [Paragraph(safe(data["document_title"]), styles["Heading2"]),
+             Paragraph(safe(data["status_text"]), styles["PPSub"])],
+        ]
+    ], colWidths=[105 * mm, 74 * mm])
+    heading.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+        ("LINEBELOW", (0, 0), (-1, -1), 1.2, colors.HexColor("#1e293b")),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    story.extend([heading, Spacer(1, 7)])
+
+    detail_pairs = [
+        ("Document No.", data.get("invoice_number_display")),
+        ("Receipt Reference", data.get("reference")),
+        ("Date", data.get("today")),
+        ("Customer / Student", data.get("person_display")),
+        ("Class / Batch", data.get("batch_name") if not data["is_shop"] else ""),
+        ("Fee Period", data.get("fee_month") if not data["is_shop"] else ""),
+        ("Owner / Tutor", data.get("owner_name")),
+        ("Business Phone", data.get("business_phone")),
+        ("UPI ID", data.get("upi")),
+        ("GSTIN", data.get("gstin")),
+        ("Business Address", data.get("business_address")),
+        ("Supplier State", data.get("supplier_state")),
+        ("Place of Supply", data.get("place_state")),
+        ("Customer Address", data.get("customer_address")),
+        ("Customer GSTIN", data.get("customer_gstin")),
+    ]
+    detail_pairs = [(label, value) for label, value in detail_pairs if value not in (None, "")]
+    if detail_pairs:
+        story.append(Paragraph("DOCUMENT & PARTY DETAILS", styles["PPSection"]))
+        detail_rows = [[cell(label), cell(value)] for label, value in detail_pairs]
+        detail_table = Table(detail_rows, colWidths=[43 * mm, 136 * mm], hAlign="LEFT")
+        detail_table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TEXTCOLOR", (0, 0), (0, -1), colors.HexColor("#64748b")),
+            ("LINEBELOW", (0, 0), (-1, -1), 0.35, colors.HexColor("#e2e8f0")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story.append(detail_table)
+
+    story.append(Paragraph("ITEM / FEE DETAILS", styles["PPSection"]))
+    headers = ["#", "Description", "Qty", "Unit Price", "Taxable", "GST", "Amount"]
+    item_rows = [[cell(h) for h in headers]]
+    if data["is_shop"]:
+        for index, item in enumerate(data.get("items", []), 1):
+            result = item.get("result", {})
+            description = item.get("name", "")
+            if item.get("hsn_sac"):
+                description += f" (HSN/SAC: {item['hsn_sac']})"
+            item_rows.append([
+                cell(index), cell(description), cell(item.get("qty", ""), True),
+                cell(f"INR {money(item.get('price', 0)):,.2f}", True),
+                cell(f"INR {money(result.get('base', 0)):,.2f}", True),
+                cell(f"INR {money(result.get('tax', 0)):,.2f}", True),
+                cell(f"INR {money(result.get('total', 0)):,.2f}", True),
+            ])
+    else:
+        item_rows.append([
+            cell(1), cell("Fee payment" + (f" — {data.get('batch_name')}" if data.get("batch_name") else "")),
+            cell("—"), cell("—"),
+            cell(f"INR {money(data.get('paid_base', 0)):,.2f}", True),
+            cell(f"INR {money(data.get('paid_tax', 0)):,.2f}", True),
+            cell(f"INR {money(data.get('paid_final', 0)):,.2f}", True),
+        ])
+        if money(data.get("due_final", 0)) > ZERO:
+            item_rows.append([
+                cell(2), cell("Pending fee balance"), cell("—"), cell("—"),
+                cell(f"INR {money(data.get('due_base', 0)):,.2f}", True),
+                cell(f"INR {money(data.get('due_tax', 0)):,.2f}", True),
+                cell(f"INR {money(data.get('due_final', 0)):,.2f}", True),
+            ])
+    if len(item_rows) == 1:
+        item_rows.append([cell("—"), cell("No line items"), cell("—"), cell("—"), cell("—"), cell("—"), cell("—")])
+
+    item_table = Table(
+        item_rows,
+        colWidths=[8 * mm, 57 * mm, 13 * mm, 27 * mm, 27 * mm, 22 * mm, 25 * mm],
+        repeatRows=1,
+        hAlign="LEFT",
+    )
+    item_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef2f7")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#334155")),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#dbe2ea")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(item_table)
+
+    story.append(Paragraph("PAYMENT SUMMARY", styles["PPSection"]))
+    total_rows = [
+        [cell("Subtotal / Taxable Value"), cell(f"INR {money(data.get('subtotal_value', 0)):,.2f}", True)],
+    ]
+    if data.get("gst_enabled"):
+        if data.get("same_state"):
+            total_rows.extend([
+                [cell("CGST"), cell(f"INR {money(data.get('total_cgst', 0)):,.2f}", True)],
+                [cell("SGST"), cell(f"INR {money(data.get('total_sgst', 0)):,.2f}", True)],
+            ])
+        else:
+            total_rows.append([cell("IGST"), cell(f"INR {money(data.get('total_gst', 0)):,.2f}", True)])
+        total_rows.append([cell("Total GST"), cell(f"INR {money(data.get('total_gst', 0)):,.2f}", True)])
+    total_rows.extend([
+        [cell("Amount Paid"), cell(f"INR {money(data.get('paid_value', 0)):,.2f}", True)],
+        [cell("Balance Due"), cell(f"INR {money(data.get('due_value', 0)):,.2f}", True)],
+        [cell("Grand Total" if data["is_shop"] else "Total Fee"), cell(f"INR {money(data.get('grand_value', 0)):,.2f}", True)],
+    ])
+    totals_table = Table(total_rows, colWidths=[125 * mm, 54 * mm], hAlign="RIGHT")
+    totals_table.setStyle(TableStyle([
+        ("LINEABOVE", (0, -1), (-1, -1), 1.2, colors.HexColor("#1e293b")),
+        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f1f5f9")),
+        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.extend([Spacer(1, 5), totals_table, Spacer(1, 12)])
+    status_box = Table([[Paragraph(
+        f"<b>{safe(data['status_text'])}</b><br/>{safe(data['document_status'])}: {safe(data['status_reason'])}",
+        styles["PPStatus"]
+    )]], colWidths=[179 * mm])
+    status_box.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#eff6ff")),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#bfdbfe")),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story.extend([
+        status_box,
+        Spacer(1, 12),
+        Paragraph("Thank you. This document was created using ParchiPay by DigiNebula.", styles["PPSub"]),
+    ])
+
+    document.build(story)
+    return buffer.getvalue()
 
 
 def display_rate(rate):
@@ -2020,7 +2238,7 @@ st.warning(
 
 
 # =========================================================
-# WHATSAPP AND SAVE
+# WHATSAPP PDF SHARING AND SAVE
 # =========================================================
 
 digits = get_phone(cust_phone)
@@ -2031,22 +2249,127 @@ wa_url = (
     if digits else f"{wa_base}?text={encoded_bill}"
 )
 
+invoice_pdf = make_invoice_pdf({
+    "document_title": document_title,
+    "business_display": business_display,
+    "owner_name": owner_name,
+    "business_phone": business_phone,
+    "upi": upi,
+    "gstin": gst_profile.get("gstin"),
+    "business_address": business_address.strip() or gst_profile.get("supplier_address"),
+    "supplier_state": gst_profile.get("supplier_state"),
+    "place_state": gst_profile.get("place_state"),
+    "customer_address": gst_profile.get("customer_address"),
+    "customer_gstin": gst_profile.get("customer_gstin"),
+    "invoice_number_display": invoice_number_display,
+    "reference": reference,
+    "today": today,
+    "person_display": person_display,
+    "batch_name": batch_name.strip() if not is_shop else "",
+    "fee_month": fee_month.strip() if not is_shop else "",
+    "items": items,
+    "is_shop": is_shop,
+    "paid_base": paid_result.get("base", ZERO),
+    "paid_tax": paid_result.get("tax", ZERO),
+    "paid_final": paid_final,
+    "due_base": due_result.get("base", ZERO),
+    "due_tax": due_result.get("tax", ZERO),
+    "due_final": due_final,
+    "subtotal_value": subtotal_value,
+    "gst_enabled": gst_enabled,
+    "same_state": same_state,
+    "total_cgst": total_cgst,
+    "total_sgst": total_sgst,
+    "total_gst": total_gst,
+    "paid_value": paid_value,
+    "due_value": due_value,
+    "grand_value": grand_value,
+    "status_text": status_text,
+    "document_status": document_status,
+    "status_reason": status_reason,
+})
+
 st.divider()
-b1, b2 = st.columns(2)
-with b1:
-    st.link_button(
-        "📲 Send Receipt on WhatsApp",
-        wa_url,
+st.subheader("Share Invoice PDF")
+st.caption("Download the PDF, or use your device's share sheet and choose WhatsApp when file sharing is supported.")
+share_col, download_col = st.columns(2)
+with share_col:
+    pdf_b64 = base64.b64encode(invoice_pdf).decode("ascii")
+    safe_share_name = f"ParchiPay-{reference}.pdf"
+    safe_share_title = html_lib.escape(f"{document_title} - {reference}")
+    safe_share_text = html_lib.escape(f"{business_display} | {document_title} | {reference}")
+    components.html(
+        f"""
+        <div style="font-family:Arial,sans-serif;">
+          <button id="pp-share-pdf" type="button" style="width:100%;
+            background:#0f766e;color:#fff;border:0;border-radius:8px;
+            padding:11px 14px;font-size:14px;font-weight:600;cursor:pointer;">
+            📲 Share Invoice PDF
+          </button>
+          <div id="pp-share-status" style="font-size:11px;color:#64748b;margin-top:6px;"></div>
+        </div>
+        <script>
+          const pdfBase64 = "{pdf_b64}";
+          const shareButton = document.getElementById("pp-share-pdf");
+          const shareStatus = document.getElementById("pp-share-status");
+          shareButton.addEventListener("click", async function () {{
+            try {{
+              if (!navigator.share || !navigator.canShare) {{
+                shareStatus.textContent = "This browser cannot share files directly. Download the PDF, then attach it in WhatsApp.";
+                return;
+              }}
+              const binary = atob(pdfBase64);
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+              const file = new File([bytes], "{safe_share_name}", {{ type: "application/pdf" }});
+              const shareData = {{ files: [file], title: "{safe_share_title}", text: "{safe_share_text}" }};
+              if (!navigator.canShare({{ files: [file] }})) {{
+                shareStatus.textContent = "File sharing is not supported here. Download the PDF and attach it in WhatsApp.";
+                return;
+              }}
+              await navigator.share(shareData);
+              shareStatus.textContent = "Share sheet opened. Choose WhatsApp to send the PDF.";
+            }} catch (error) {{
+              if (error && error.name === "AbortError") {{
+                shareStatus.textContent = "Sharing cancelled.";
+              }} else {{
+                shareStatus.textContent = "Could not share from this browser. Download the PDF and attach it in WhatsApp.";
+              }}
+            }}
+          }});
+        </script>
+        """,
+        height=78,
+        scrolling=False,
+    )
+with download_col:
+    st.download_button(
+        "⬇️ Download Invoice PDF",
+        data=invoice_pdf,
+        file_name=f"ParchiPay-{reference}.pdf",
+        mime="application/pdf",
         use_container_width=True,
-        type="primary",
         disabled=not receipt_valid,
     )
-with b2:
+
+st.link_button(
+    "Open WhatsApp Message",
+    wa_url,
+    use_container_width=True,
+    disabled=not receipt_valid,
+)
+st.caption("If direct file sharing is unavailable, download the PDF, open WhatsApp, and attach the downloaded PDF manually. The WhatsApp message link alone sends text, not an attachment.")
+
+st.divider()
+save_col1, save_col2 = st.columns(2)
+with save_col1:
     save_clicked = st.button(
         "💾 Save to Cloud History",
         use_container_width=True,
         disabled=not receipt_valid,
     )
+with save_col2:
+    st.caption("Cloud saving requires login and a matching business profile.")
 
 
 # =========================================================
