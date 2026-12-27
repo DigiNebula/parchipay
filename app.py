@@ -1,12 +1,14 @@
 import requests
 import re
 import html as html_lib
+import base64
 import uuid
 import urllib.parse
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 
 import streamlit as st
+import streamlit.components.v1 as components
 from supabase import create_client
 
 
@@ -1796,6 +1798,78 @@ invoice_html = f"""
 """
 
 st.markdown(invoice_html, unsafe_allow_html=True)
+
+# =========================================================
+# PRINT INVOICE — LOGIN REQUIRED
+# =========================================================
+
+if is_authenticated:
+    printable_document = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{invoice_escape(document_title)} — {invoice_escape(reference)}</title>
+  <style>
+    @page {{ size: A4; margin: 12mm; }}
+    html, body {{ margin: 0; padding: 0; background: #fff; }}
+    body {{ font-family: Arial, Helvetica, sans-serif; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+    .pp-invoice {{ max-width: none !important; width: 100% !important; margin: 0 auto !important; box-shadow: none !important; border: 0 !important; border-radius: 0 !important; }}
+    @media print {{ .pp-invoice {{ break-inside: avoid; }} }}
+  </style>
+</head>
+<body>
+{invoice_html}
+</body>
+</html>"""
+    printable_b64 = base64.b64encode(
+        printable_document.encode("utf-8")
+    ).decode("ascii")
+
+    components.html(
+        f"""
+        <div style="font-family:Arial,sans-serif;">
+          <button id="pp-print-invoice" type="button" style="
+            background:#0f766e;color:#fff;border:0;border-radius:8px;
+            padding:11px 18px;font-size:14px;font-weight:600;cursor:pointer;">
+            🖨️ Print Invoice
+          </button>
+          <span id="pp-print-message" style="margin-left:10px;font-size:12px;color:#64748b;"></span>
+        </div>
+        <script>
+          const invoiceData = "{printable_b64}";
+          document.getElementById("pp-print-invoice").addEventListener("click", function () {{
+            const binary = atob(invoiceData);
+            const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+            const html = new TextDecoder("utf-8").decode(bytes);
+            const blob = new Blob([html], {{ type: "text/html;charset=utf-8" }});
+            const url = URL.createObjectURL(blob);
+            const printWindow = window.open(url, "_blank");
+            if (!printWindow) {{
+              document.getElementById("pp-print-message").textContent =
+                "Allow pop-ups to open the printable invoice.";
+              URL.revokeObjectURL(url);
+              return;
+            }}
+            printWindow.addEventListener("load", function () {{
+              printWindow.focus();
+              setTimeout(function () {{ printWindow.print(); }}, 500);
+            }}, {{ once: true }});
+            setTimeout(function () {{ URL.revokeObjectURL(url); }}, 60000);
+          }});
+        </script>
+        """,
+        height=58,
+        scrolling=False,
+    )
+else:
+    if st.button(
+        "🖨️ Print Invoice",
+        key="guest_print_invoice",
+        use_container_width=True,
+    ):
+        st.session_state["show_authentication_screen"] = True
+        st.rerun()
 
 if gst_profile["status"] == "Not GST registered" or ordinary_receipt_only:
     st.caption("Ordinary non-GST receipt: ParchiPay has not added GST.")
