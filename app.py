@@ -365,6 +365,117 @@ def new_reference(mode_key):
     return st.session_state[key]
 
 
+def load_business_profile(profile_type):
+    """Load the signed-in user's saved shop/coaching profile under RLS."""
+    if not is_authenticated:
+        return {}
+    try:
+        response = (
+            supabase.table("parchipay_business_profiles")
+            .select(
+                "id, owner_name, business_name, address, phone, upi_id, "
+                "gst_status, gstin, supplier_state"
+            )
+            .eq("user_id", st.session_state["auth_user_id"])
+            .eq("profile_type", profile_type)
+            .limit(1)
+            .execute()
+        )
+        return response.data[0] if response.data else {}
+    except Exception:
+        st.warning("Saved business details could not be loaded. You can still enter them manually.")
+        return {}
+
+
+def apply_business_profile_defaults(prefix, saved_profile):
+    """Apply saved defaults once per signed-in user and profile type."""
+    if not is_authenticated:
+        return
+
+    user_id = st.session_state.get("auth_user_id", "")
+    loaded_key = f"_business_profile_loaded_{user_id}_{prefix}"
+    if st.session_state.get(loaded_key):
+        return
+
+    defaults = {
+        f"{prefix}_owner_name": saved_profile.get("owner_name") or "",
+        f"{prefix}_business_name": saved_profile.get("business_name") or "",
+        f"{prefix}_business_address": saved_profile.get("address") or "",
+        f"{prefix}_business_phone": saved_profile.get("phone") or "",
+        f"{prefix}_upi_id": saved_profile.get("upi_id") or "",
+        f"{prefix}_gst_status": saved_profile.get("gst_status") or "Not GST registered",
+        f"{prefix}_gstin": saved_profile.get("gstin") or "",
+        f"{prefix}_supplier_address": saved_profile.get("address") or "",
+    }
+    for key, value in defaults.items():
+        if not st.session_state.get(key):
+            st.session_state[key] = value
+
+    supplier_state = saved_profile.get("supplier_state")
+    if supplier_state in STATES:
+        st.session_state.setdefault(f"{prefix}_supplier_state", supplier_state)
+        st.session_state.setdefault(f"{prefix}_place_state", supplier_state)
+
+    st.session_state[loaded_key] = True
+
+
+def save_business_profile(profile_type, owner_name, business_name, address, phone, upi_id, gst_profile):
+    """Insert or update one business profile; RLS restricts it to its owner."""
+    user_id = st.session_state.get("auth_user_id")
+    if not user_id:
+        return False, "Please log in to save your business profile."
+
+    profile_data = {
+        "user_id": user_id,
+        "profile_type": profile_type,
+        "owner_name": owner_name.strip() or None,
+        "business_name": business_name.strip(),
+        "address": (address.strip() or gst_profile.get("supplier_address", "").strip()) or None,
+        "phone": phone.strip() or None,
+        "upi_id": upi_id.strip() or None,
+        "gst_status": gst_profile.get("status") or "Not GST registered",
+        "gstin": gst_profile.get("gstin") or None,
+        "supplier_state": gst_profile.get("supplier_state") or None,
+    }
+
+    if not profile_data["business_name"]:
+        return False, "Enter your shop or coaching-centre name before saving."
+
+    try:
+        existing = (
+            supabase.table("parchipay_business_profiles")
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("profile_type", profile_type)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            supabase.table("parchipay_business_profiles").update(profile_data).eq(
+                "id", existing.data[0]["id"]
+            ).eq("user_id", user_id).execute()
+        else:
+            supabase.table("parchipay_business_profiles").insert(profile_data).execute()
+        return True, "Business profile saved. These details will be filled automatically next time."
+    except Exception:
+        return False, "Could not save the business profile. Check the business-profile table and its owner-only RLS policies."
+
+
+def render_save_business_profile(profile_type, owner_name, business_name, address, phone, upi_id, gst_profile):
+    """Show the profile-save action for both guest and signed-in modes."""
+    if st.button("💾 Save Business Profile", key=f"save_{profile_type}_business_profile", use_container_width=True):
+        if not is_authenticated:
+            st.session_state["show_authentication_screen"] = True
+            st.rerun()
+        ok, message = save_business_profile(
+            profile_type, owner_name, business_name, address, phone, upi_id, gst_profile
+        )
+        if ok:
+            st.success(message)
+        else:
+            st.error(message)
+
+
 # =========================================================
 # ACCOUNT DELETION — EDGE FUNCTION HELPERS
 # =========================================================
@@ -1061,6 +1172,8 @@ mode = st.radio(
 )
 is_shop = mode == "🛒 Shop / Order Bill"
 mode_key = "shop" if is_shop else "coaching"
+saved_business_profile = load_business_profile(mode_key)
+apply_business_profile_defaults(mode_key, saved_business_profile)
 reference = new_reference(mode_key)
 today = datetime.now().strftime("%d %b %Y")
 
@@ -1089,17 +1202,23 @@ if is_shop:
     c1, c2 = st.columns(2)
 
     with c1:
-        shop = st.text_input("Shop / Business Name", placeholder="e.g. Sharma Kirana Store")
+        shop = st.text_input("Shop / Business Name", key="shop_business_name", placeholder="e.g. Sharma Kirana Store")
+        owner_name = st.text_input("Owner Name", key="shop_owner_name")
         cust_name = st.text_input("Customer Name (Optional)")
     with c2:
-        upi = st.text_input("Your UPI ID (Optional)", placeholder="e.g. 9876543210@upi")
+        upi = st.text_input("Your UPI ID (Optional)", key="shop_upi_id", placeholder="e.g. 9876543210@upi")
+        business_phone = st.text_input("Business Phone (Optional)", key="shop_business_phone")
         cust_phone = st.text_input("Customer WhatsApp (10 digits)")
+    business_address = st.text_area("Business Address (Optional)", key="shop_business_address", height=68)
 
     business_display = shop.strip() or "My Store"
     person_display = cust_name.strip()
 
     st.divider()
     gst_profile = add_gst_profile("shop", "GST & Document Settings — Shop")
+    render_save_business_profile(
+        "shop", owner_name, shop, business_address, business_phone, upi, gst_profile
+    )
     profile_registered = gst_profile["status"] != "Not GST registered"
     ordinary_receipt_only = False
     if profile_registered:
@@ -1260,6 +1379,9 @@ if is_shop:
 
     lines = [
         f"*{business_display.upper()}*",
+        *([f"Owner: {owner_name.strip()}"] if owner_name.strip() else []),
+        *([f"Business Address: {business_address.strip()}"] if business_address.strip() else []),
+        *([f"Business Phone: {business_phone.strip()}"] if business_phone.strip() else []),
         f"Document: {gst_profile['document_type']}",
         f"Document No: {gst_profile['invoice_number'] or 'Internal reference only'}",
         f"Receipt Reference: {reference}",
@@ -1328,13 +1450,16 @@ else:
     st.subheader("Institute Details")
     c1, c2 = st.columns(2)
     with c1:
-        institute = st.text_input("Coaching / Tutor Name", placeholder="e.g. Apex Classes")
+        institute = st.text_input("Coaching / Tutor Name", key="coaching_business_name", placeholder="e.g. Apex Classes")
+        owner_name = st.text_input("Owner / Tutor Name", key="coaching_owner_name")
         student_name = st.text_input("Student Name")
         batch_name = st.text_input("Class / Batch")
     with c2:
-        upi = st.text_input("Your UPI ID (Optional)", placeholder="e.g. 9876543210@upi")
+        upi = st.text_input("Your UPI ID (Optional)", key="coaching_upi_id", placeholder="e.g. 9876543210@upi")
+        business_phone = st.text_input("Institute Phone (Optional)", key="coaching_business_phone")
         cust_phone = st.text_input("Student / Parent WhatsApp (10 digits)")
         fee_month = st.text_input("Fee Month / Term", value=datetime.now().strftime("%B %Y"))
+    business_address = st.text_area("Institute Address (Optional)", key="coaching_business_address", height=68)
 
     business_display = institute.strip() or "Coaching Institute"
     person_display = student_name.strip()
@@ -1342,6 +1467,9 @@ else:
 
     st.divider()
     gst_profile = add_gst_profile("coaching", "GST & Document Settings — Coaching")
+    render_save_business_profile(
+        "coaching", owner_name, institute, business_address, business_phone, upi, gst_profile
+    )
     profile_registered = gst_profile["status"] != "Not GST registered"
     ordinary_receipt_only = False
     if profile_registered:
@@ -1431,6 +1559,9 @@ else:
 
     lines = [
         f"*{business_display.upper()} — FEE DOCUMENT*",
+        *([f"Owner / Tutor: {owner_name.strip()}"] if owner_name.strip() else []),
+        *([f"Institute Address: {business_address.strip()}"] if business_address.strip() else []),
+        *([f"Institute Phone: {business_phone.strip()}"] if business_phone.strip() else []),
         f"Document: {gst_profile['document_type']}",
         f"Document No: {gst_profile['invoice_number'] or 'Internal reference only'}",
         f"Receipt Reference: {reference}",
@@ -1623,8 +1754,10 @@ invoice_details = (
 
 supplier_details = (
     invoice_row("Business Name", business_display) +
+    invoice_row("Owner / Tutor", owner_name.strip()) +
     invoice_row("GSTIN", gst_profile.get("gstin")) +
-    invoice_row("Supplier Address", gst_profile.get("supplier_address")) +
+    invoice_row("Business Address", business_address.strip() or gst_profile.get("supplier_address")) +
+    invoice_row("Business Phone", business_phone.strip()) +
     invoice_row("Business State", gst_profile.get("supplier_state")) +
     invoice_row("Place of Supply", gst_profile.get("place_state")) +
     invoice_row("UPI ID", upi.strip())
