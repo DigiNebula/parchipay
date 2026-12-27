@@ -366,18 +366,16 @@ def new_reference(mode_key):
 
 
 def load_business_profile(profile_type):
-    """Load the signed-in user's saved shop/coaching profile under RLS."""
+    """Load only the four business identity fields saved for this account."""
     if not is_authenticated:
         return {}
     try:
         response = (
             supabase.table("parchipay_business_profiles")
-            .select(
-                "id, owner_name, business_name, address, phone, upi_id, "
-                "gst_status, gstin, supplier_state"
-            )
+            .select("id, updated_at, owner_name, business_name, phone, upi_id")
             .eq("user_id", st.session_state["auth_user_id"])
             .eq("profile_type", profile_type)
+            .order("updated_at", desc=True)
             .limit(1)
             .execute()
         )
@@ -388,58 +386,60 @@ def load_business_profile(profile_type):
 
 
 def apply_business_profile_defaults(prefix, saved_profile):
-    """Apply saved defaults once per signed-in user and profile type."""
+    """Fill the four business fields before their widgets are rendered."""
     if not is_authenticated:
         return
 
     user_id = st.session_state.get("auth_user_id", "")
+    profile_marker = (
+        f"{saved_profile.get('id') or 'no-profile'}:"
+        f"{saved_profile.get('updated_at') or ''}"
+    )
     loaded_key = f"_business_profile_loaded_{user_id}_{prefix}"
-    if st.session_state.get(loaded_key):
+
+    # Refill when the account/profile changes, but do not overwrite edits on
+    # ordinary Streamlit reruns while the user is preparing a bill.
+    if st.session_state.get(loaded_key) == profile_marker:
         return
 
     defaults = {
         f"{prefix}_owner_name": saved_profile.get("owner_name") or "",
         f"{prefix}_business_name": saved_profile.get("business_name") or "",
-        f"{prefix}_business_address": saved_profile.get("address") or "",
         f"{prefix}_business_phone": saved_profile.get("phone") or "",
         f"{prefix}_upi_id": saved_profile.get("upi_id") or "",
-        f"{prefix}_gst_status": saved_profile.get("gst_status") or "Not GST registered",
-        f"{prefix}_gstin": saved_profile.get("gstin") or "",
-        f"{prefix}_supplier_address": saved_profile.get("address") or "",
     }
     for key, value in defaults.items():
-        if not st.session_state.get(key):
-            st.session_state[key] = value
+        st.session_state[key] = value
 
-    supplier_state = saved_profile.get("supplier_state")
-    if supplier_state in STATES:
-        st.session_state.setdefault(f"{prefix}_supplier_state", supplier_state)
-        st.session_state.setdefault(f"{prefix}_place_state", supplier_state)
-
-    st.session_state[loaded_key] = True
+    st.session_state[loaded_key] = profile_marker
 
 
-def save_business_profile(profile_type, owner_name, business_name, address, phone, upi_id, gst_profile):
-    """Insert or update one business profile; RLS restricts it to its owner."""
+def save_business_profile(profile_type, owner_name, business_name, phone, upi_id):
+    """Save only owner name, business name, business phone and business UPI ID."""
     user_id = st.session_state.get("auth_user_id")
     if not user_id:
         return False, "Please log in to save your business profile."
 
+    clean_business_name = (business_name or "").strip()
+    if not clean_business_name:
+        return False, "Enter your shop or coaching-centre name before saving."
+
     profile_data = {
         "user_id": user_id,
         "profile_type": profile_type,
-        "owner_name": owner_name.strip() or None,
-        "business_name": business_name.strip(),
-        "address": (address.strip() or gst_profile.get("supplier_address", "").strip()) or None,
-        "phone": phone.strip() or None,
-        "upi_id": upi_id.strip() or None,
-        "gst_status": gst_profile.get("status") or "Not GST registered",
-        "gstin": gst_profile.get("gstin") or None,
-        "supplier_state": gst_profile.get("supplier_state") or None,
-    }
+        "owner_name": (owner_name or "").strip() or None,
+        "business_name": clean_business_name,
+        "phone": (phone or "").strip() or None,
+        "upi_id": (upi_id or "").strip() or None,
 
-    if not profile_data["business_name"]:
-        return False, "Enter your shop or coaching-centre name before saving."
+        # Clear older profile fields: GST/address details are entered for each
+        # bill and are not part of the saved business profile.
+        "address": None,
+        "gst_status": "Not GST registered",
+        "gstin": None,
+        "supplier_state": None,
+        "updated_at": datetime.utcnow().isoformat(),
+    }
 
     try:
         existing = (
@@ -447,6 +447,7 @@ def save_business_profile(profile_type, owner_name, business_name, address, phon
             .select("id")
             .eq("user_id", user_id)
             .eq("profile_type", profile_type)
+            .order("updated_at", desc=True)
             .limit(1)
             .execute()
         )
@@ -456,19 +457,19 @@ def save_business_profile(profile_type, owner_name, business_name, address, phon
             ).eq("user_id", user_id).execute()
         else:
             supabase.table("parchipay_business_profiles").insert(profile_data).execute()
-        return True, "Business profile saved. These details will be filled automatically next time."
+        return True, "Business profile saved. These four business details will fill the bill fields next time."
     except Exception:
         return False, "Could not save the business profile. Check the business-profile table and its owner-only RLS policies."
 
 
-def render_save_business_profile(profile_type, owner_name, business_name, address, phone, upi_id, gst_profile):
+def render_save_business_profile(profile_type, owner_name, business_name, phone, upi_id):
     """Show the profile-save action for both guest and signed-in modes."""
     if st.button("💾 Save Business Profile", key=f"save_{profile_type}_business_profile", use_container_width=True):
         if not is_authenticated:
             st.session_state["show_authentication_screen"] = True
             st.rerun()
         ok, message = save_business_profile(
-            profile_type, owner_name, business_name, address, phone, upi_id, gst_profile
+            profile_type, owner_name, business_name, phone, upi_id
         )
         if ok:
             st.success(message)
@@ -1217,7 +1218,7 @@ if is_shop:
     st.divider()
     gst_profile = add_gst_profile("shop", "GST & Document Settings — Shop")
     render_save_business_profile(
-        "shop", owner_name, shop, business_address, business_phone, upi, gst_profile
+        "shop", owner_name, shop, business_phone, upi
     )
     profile_registered = gst_profile["status"] != "Not GST registered"
     ordinary_receipt_only = False
@@ -1468,7 +1469,7 @@ else:
     st.divider()
     gst_profile = add_gst_profile("coaching", "GST & Document Settings — Coaching")
     render_save_business_profile(
-        "coaching", owner_name, institute, business_address, business_phone, upi, gst_profile
+        "coaching", owner_name, institute, business_phone, upi
     )
     profile_registered = gst_profile["status"] != "Not GST registered"
     ordinary_receipt_only = False
