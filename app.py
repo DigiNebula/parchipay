@@ -1589,11 +1589,15 @@ invoice_details = (
 )
 
 supplier_details = (
+    invoice_row("Business Name", business_display) +
     invoice_row("GSTIN", gst_profile.get("gstin")) +
     invoice_row("Supplier Address", gst_profile.get("supplier_address")) +
     invoice_row("Business State", gst_profile.get("supplier_state")) +
-    invoice_row("Place of Supply", gst_profile.get("place_state"))
+    invoice_row("Place of Supply", gst_profile.get("place_state")) +
+    invoice_row("UPI ID", upi.strip())
 )
+if not supplier_details:
+    supplier_details = invoice_row("Supplier Information", "Not provided")
 
 table_rows = []
 if is_shop:
@@ -1663,18 +1667,22 @@ totals_html = "".join([
     '</strong></div>'
 ])
 
-status_text = (
-    "PAID IN FULL" if not is_shop and due_final == ZERO and total_fee > ZERO
-    else "PARTIALLY PAID" if not is_shop and due_final > ZERO
-    else "PAYMENT RECEIPT" if not is_shop
-    else "PAYMENT RECEIVED"
-)
+# Payment status must reflect the actual paid and outstanding amounts
+# for both Shop bills and Coaching receipts.
+if grand_value > ZERO and due_value <= ZERO and paid_value > ZERO:
+    status_text = "PAID IN FULL"
+elif paid_value > ZERO and due_value > ZERO:
+    status_text = "PARTIALLY PAID"
+elif due_value > ZERO and paid_value <= ZERO:
+    status_text = "PAYMENT DUE"
+else:
+    status_text = "DRAFT"
 
 invoice_html = f"""
 <div class="pp-invoice">
   <style>
     .pp-invoice {{ background:#fff; color:#172033; border:1px solid #dce2ea;
-      border-radius:12px; padding:30px; max-width:850px; margin:0 auto;
+      border-radius:12px; padding:42px 30px 30px; max-width:850px; margin:0 auto;
       font-family:Arial,Helvetica,sans-serif; box-shadow:0 4px 18px rgba(15,23,42,.06); }}
     .pp-invoice * {{ box-sizing:border-box; }}
     .pp-top {{ display:flex; justify-content:space-between; gap:20px;
