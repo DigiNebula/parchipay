@@ -374,6 +374,58 @@ DELETION_OTP_URL = (
     else ""
 )
 
+DELETION_PROCESS_URL = (
+    f"{SUPABASE_URL}/functions/v1/delete_parchipay_account"
+    if SUPABASE_URL
+    else ""
+)
+
+
+def call_deletion_process_diagnostic(test_header):
+    """Run a non-destructive, admin-authenticated Edge Function diagnostic."""
+    try:
+        if not DELETION_PROCESS_URL:
+            return False, {
+                "error": "Account-deletion processing service is not configured."
+            }, None
+
+        session = supabase.auth.get_session()
+        if not session or not session.access_token:
+            return False, {
+                "error": "Your session has expired. Please log in again."
+            }, None
+
+        headers = {
+            "Authorization": f"Bearer {session.access_token}",
+            "apikey": st.secrets["SUPABASE_KEY"],
+            "Content-Type": "application/json",
+            test_header: "true",
+        }
+
+        response = requests.post(
+            DELETION_PROCESS_URL,
+            headers=headers,
+            json={},
+            timeout=25,
+        )
+
+        try:
+            result = response.json()
+        except ValueError:
+            result = {"message": "The function returned a non-JSON response."}
+
+        if not isinstance(result, (dict, list, str, int, float, bool)):
+            result = {"message": "The function returned an unsupported response."}
+
+        return response.ok, result, response.status_code
+
+    except requests.Timeout:
+        return False, {"error": "Diagnostic request timed out."}, None
+    except requests.RequestException:
+        return False, {"error": "Could not contact the deletion-processing service."}, None
+    except Exception:
+        return False, {"error": "The diagnostic could not be completed."}, None
+
 
 def call_deletion_otp(action, payload):
     """Call the authenticated account-deletion OTP Edge Function."""
@@ -678,6 +730,64 @@ if st.sidebar.button("Logout", use_container_width=True):
     st.session_state.pop("deletion_challenge_expires_at", None)
 
     st.rerun()
+
+
+# =========================================================
+# ADMIN-ONLY — DELETION PROCESSING DIAGNOSTICS
+# =========================================================
+
+try:
+    admin_check = (
+        supabase.table("parchipay_admins")
+        .select("user_id")
+        .eq("user_id", st.session_state["auth_user_id"])
+        .limit(1)
+        .execute()
+    )
+    is_registered_admin = bool(admin_check.data)
+except Exception:
+    is_registered_admin = False
+
+if is_registered_admin:
+    with st.sidebar.expander("Admin Diagnostics"):
+        st.caption(
+            "These checks only inspect service configuration and connectivity. "
+            "They do not approve requests or delete accounts."
+        )
+
+        if st.button(
+            "Test Function Configuration",
+            key="admin_test_deletion_config",
+            use_container_width=True,
+        ):
+            with st.spinner("Checking deletion-function configuration..."):
+                ok, diagnostic_result, http_status = (
+                    call_deletion_process_diagnostic("x-parchipay-config-test")
+                )
+            if http_status is not None:
+                st.caption(f"HTTP status: {http_status}")
+            if ok:
+                st.success("Configuration diagnostic request completed.")
+            else:
+                st.warning("Configuration diagnostic did not complete successfully.")
+            st.json(diagnostic_result)
+
+        if st.button(
+            "Test Supabase Connectivity",
+            key="admin_test_deletion_connectivity",
+            use_container_width=True,
+        ):
+            with st.spinner("Testing deletion-function connectivity..."):
+                ok, diagnostic_result, http_status = (
+                    call_deletion_process_diagnostic("x-parchipay-connectivity-test")
+                )
+            if http_status is not None:
+                st.caption(f"HTTP status: {http_status}")
+            if ok:
+                st.success("Connectivity diagnostic request completed.")
+            else:
+                st.warning("Connectivity diagnostic did not complete successfully.")
+            st.json(diagnostic_result)
 
 
 # =========================================================
