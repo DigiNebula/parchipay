@@ -1,5 +1,6 @@
 import requests
 import re
+import html as html_lib
 import uuid
 import urllib.parse
 from decimal import Decimal, ROUND_HALF_UP
@@ -1559,8 +1560,196 @@ st.caption(
 )
 
 st.divider()
-st.subheader("Receipt Preview")
-st.code(bill_text, language=None)
+st.subheader("Invoice / Receipt Preview")
+st.caption("This is a formatted document preview. GST Review Mode still determines whether a GST document can be issued.")
+
+def invoice_escape(value):
+    return html_lib.escape(str(value if value is not None else ""))
+
+def invoice_row(label, value):
+    if value in (None, ""):
+        return ""
+    return (
+        '<div class="pp-detail"><span>' + invoice_escape(label) +
+        '</span><strong>' + invoice_escape(value) + '</strong></div>'
+    )
+
+invoice_number_display = gst_profile.get("invoice_number") or reference
+document_title = gst_profile.get("document_type", "Payment Receipt")
+customer_label = "Student / Customer" if not is_shop else "Bill To"
+invoice_details = (
+    invoice_row("Document No.", invoice_number_display) +
+    invoice_row("Receipt Reference", reference) +
+    invoice_row("Date", today) +
+    invoice_row(customer_label, person_display) +
+    invoice_row("Batch / Class", batch_name.strip() if not is_shop else "") +
+    invoice_row("Period", fee_month.strip() if not is_shop else "") +
+    invoice_row("Customer Address", gst_profile.get("customer_address")) +
+    invoice_row("Customer GSTIN", gst_profile.get("customer_gstin"))
+)
+
+supplier_details = (
+    invoice_row("GSTIN", gst_profile.get("gstin")) +
+    invoice_row("Supplier Address", gst_profile.get("supplier_address")) +
+    invoice_row("Business State", gst_profile.get("supplier_state")) +
+    invoice_row("Place of Supply", gst_profile.get("place_state"))
+)
+
+table_rows = []
+if is_shop:
+    for index, item in enumerate(items, 1):
+        result = item["result"]
+        table_rows.append(
+            "<tr>"
+            f"<td>{index}</td>"
+            f"<td>{invoice_escape(item['name'])}"
+            f"<small>HSN/SAC: {invoice_escape(item.get('hsn_sac') or '—')}</small></td>"
+            f"<td class='num'>{invoice_escape(item['qty'])}</td>"
+            f"<td class='num'>{invoice_escape(rupees(item['price']))}</td>"
+            f"<td class='num'>{invoice_escape(rupees(result['base']))}</td>"
+            f"<td class='num'>{invoice_escape(rupees(result['tax']))}</td>"
+            f"<td class='num'>{invoice_escape(rupees(result['total']))}</td>"
+            "</tr>"
+        )
+else:
+    table_rows.append(
+        "<tr><td>1</td><td>Fee payment"
+        f"<small>{invoice_escape(batch_name.strip())}</small></td>"
+        "<td class='num'>—</td><td class='num'>—</td>"
+        f"<td class='num'>{invoice_escape(rupees(paid_result['base']))}</td>"
+        f"<td class='num'>{invoice_escape(rupees(paid_result['tax']))}</td>"
+        f"<td class='num'>{invoice_escape(rupees(paid_final))}</td></tr>"
+    )
+    if due_final > ZERO:
+        table_rows.append(
+            "<tr><td>2</td><td>Pending fee balance"
+            f"<small>{invoice_escape(fee_month.strip())}</small></td>"
+            "<td class='num'>—</td><td class='num'>—</td>"
+            f"<td class='num'>{invoice_escape(rupees(due_result['base']))}</td>"
+            f"<td class='num'>{invoice_escape(rupees(due_result['tax']))}</td>"
+            f"<td class='num'>{invoice_escape(rupees(due_final))}</td></tr>"
+        )
+
+if not table_rows:
+    table_rows.append("<tr><td colspan='7' class='empty'>Add an item or fee amount to preview the document.</td></tr>")
+
+subtotal_value = subtotal if is_shop else total_taxable
+grand_value = grand_total if is_shop else total_fee
+paid_value = paid_record
+due_value = due_record
+
+tax_summary = ""
+if gst_enabled:
+    if same_state:
+        tax_summary = (
+            invoice_row("CGST", rupees(total_cgst)) +
+            invoice_row("SGST", rupees(total_sgst))
+        )
+    else:
+        tax_summary = invoice_row("IGST", rupees(total_gst))
+    tax_summary += invoice_row("Total GST", rupees(total_gst))
+
+status_text = (
+    "PAID IN FULL" if not is_shop and due_final == ZERO and total_fee > ZERO
+    else "PARTIALLY PAID" if not is_shop and due_final > ZERO
+    else "PAYMENT RECEIPT" if not is_shop
+    else "PAYMENT RECEIVED"
+)
+
+invoice_html = f"""
+<div class="pp-invoice">
+  <style>
+    .pp-invoice {{ background:#fff; color:#172033; border:1px solid #dce2ea;
+      border-radius:12px; padding:30px; max-width:850px; margin:0 auto;
+      font-family:Arial,Helvetica,sans-serif; box-shadow:0 4px 18px rgba(15,23,42,.06); }}
+    .pp-invoice * {{ box-sizing:border-box; }}
+    .pp-top {{ display:flex; justify-content:space-between; gap:20px;
+      align-items:flex-start; border-bottom:2px solid #1e293b; padding-bottom:20px; }}
+    .pp-brand {{ font-size:25px; font-weight:800; letter-spacing:.3px; }}
+    .pp-kind {{ color:#64748b; font-size:12px; margin-top:5px; }}
+    .pp-doc {{ text-align:right; }}
+    .pp-doc h2 {{ margin:0; font-size:22px; color:#0f172a; }}
+    .pp-doc div {{ margin-top:6px; color:#475569; font-size:12px; }}
+    .pp-section {{ margin-top:22px; }}
+    .pp-section h3 {{ font-size:12px; color:#64748b; text-transform:uppercase;
+      letter-spacing:1px; margin:0 0 9px; }}
+    .pp-details {{ display:grid; grid-template-columns:1fr 1fr; gap:0 24px; }}
+    .pp-detail {{ display:flex; justify-content:space-between; gap:12px;
+      padding:7px 0; border-bottom:1px solid #edf0f4; font-size:12px; }}
+    .pp-detail span {{ color:#64748b; }}
+    .pp-detail strong {{ color:#172033; text-align:right; overflow-wrap:anywhere; }}
+    .pp-invoice table {{ width:100%; border-collapse:collapse; margin-top:12px; font-size:12px; }}
+    .pp-invoice th {{ background:#f1f5f9; color:#334155; text-align:left;
+      padding:10px 8px; border-bottom:1px solid #cbd5e1; }}
+    .pp-invoice td {{ padding:11px 8px; border-bottom:1px solid #e8edf2; vertical-align:top; }}
+    .pp-invoice td small {{ display:block; color:#64748b; margin-top:4px; }}
+    .pp-invoice .num {{ text-align:right; white-space:nowrap; }}
+    .pp-invoice .empty {{ text-align:center; color:#64748b; padding:22px; }}
+    .pp-bottom {{ display:flex; justify-content:flex-end; margin-top:18px; }}
+    .pp-totals {{ width:min(100%,360px); }}
+    .pp-total-line {{ display:flex; justify-content:space-between; gap:20px;
+      padding:6px 0; color:#475569; font-size:13px; }}
+    .pp-grand {{ border-top:2px solid #1e293b; margin-top:7px; padding-top:12px;
+      color:#0f172a; font-size:17px; font-weight:800; }}
+    .pp-status {{ display:inline-block; margin-top:18px; padding:8px 12px;
+      background:#eff6ff; color:#1d4ed8; border-radius:6px; font-size:11px;
+      font-weight:700; letter-spacing:.5px; }}
+    .pp-footer {{ border-top:1px solid #e2e8f0; margin-top:25px; padding-top:13px;
+      color:#94a3b8; font-size:10px; text-align:center; }}
+    @media (max-width:600px) {{
+      .pp-invoice {{ padding:18px; }}
+      .pp-top {{ flex-direction:column; }}
+      .pp-doc {{ text-align:left; }}
+      .pp-details {{ grid-template-columns:1fr; }}
+      .pp-invoice table {{ font-size:10px; }}
+      .pp-invoice th,.pp-invoice td {{ padding:7px 4px; }}
+    }}
+  </style>
+  <div class="pp-top">
+    <div>
+      <div class="pp-brand">{invoice_escape(business_display)}</div>
+      <div class="pp-kind">Prepared with ParchiPay by DigiNebula</div>
+    </div>
+    <div class="pp-doc">
+      <h2>{invoice_escape(document_title)}</h2>
+      <div>{invoice_escape(status_text)}</div>
+    </div>
+  </div>
+  <div class="pp-section">
+    <h3>Document Details</h3>
+    <div class="pp-details">{invoice_details}</div>
+  </div>
+  <div class="pp-section">
+    <h3>Supplier Details</h3>
+    <div class="pp-details">{supplier_details or invoice_row("UPI ID", upi.strip())}</div>
+  </div>
+  <div class="pp-section">
+    <h3>{'Item Details' if is_shop else 'Fee Details'}</h3>
+    <table>
+      <thead><tr>
+        <th>#</th><th>Description</th><th class="num">Qty</th>
+        <th class="num">Unit Price</th><th class="num">Taxable</th>
+        <th class="num">GST</th><th class="num">Amount</th>
+      </tr></thead>
+      <tbody>{''.join(table_rows)}</tbody>
+    </table>
+  </div>
+  <div class="pp-bottom">
+    <div class="pp-totals">
+      <div class="pp-total-line"><span>Subtotal / Taxable Value</span><strong>{invoice_escape(rupees(subtotal_value))}</strong></div>
+      {tax_summary}
+      {invoice_row("Amount Paid", rupees(paid_value))}
+      {invoice_row("Balance Due", rupees(due_value))}
+      <div class="pp-total-line pp-grand"><span>{'Grand Total' if is_shop else 'Total Fee'}</span>
+        <strong>{invoice_escape(rupees(grand_value))}</strong></div>
+    </div>
+  </div>
+  <div class="pp-status">{invoice_escape(status_text)}</div>
+  <div class="pp-footer">Thank you. This document was created using ParchiPay by DigiNebula.</div>
+</div>
+"""
+
+st.markdown(invoice_html, unsafe_allow_html=True)
 
 if gst_profile["status"] == "Not GST registered" or ordinary_receipt_only:
     st.caption("Ordinary non-GST receipt: ParchiPay has not added GST.")
