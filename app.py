@@ -1233,9 +1233,28 @@ if is_shop:
             st.metric("IGST", rupees(total_gst))
     st.metric("Grand Total", rupees(grand_total))
 
-    pay_amount = grand_total
-    paid_record = grand_total
-    due_record = ZERO
+    st.subheader("Payment Details")
+    if "shop_amount_paid_now" in st.session_state:
+        st.session_state["shop_amount_paid_now"] = min(
+            max(float(st.session_state["shop_amount_paid_now"]), 0.0),
+            float(grand_total),
+        )
+    paid_input = st.number_input(
+        "Amount Paid Now (₹)",
+        min_value=0.0,
+        max_value=float(grand_total),
+        value=0.0,
+        step=1.0,
+        key="shop_amount_paid_now",
+        help="Enter the amount the customer has actually paid. The remaining balance is calculated automatically.",
+    )
+    paid_record = money(paid_input)
+    due_record = money(max(ZERO, grand_total - paid_record))
+
+    st.metric("Amount Paid", rupees(paid_record))
+    st.metric("Balance Due", rupees(due_record))
+
+    pay_amount = due_record
 
     lines = [
         f"*{business_display.upper()}*",
@@ -1284,7 +1303,19 @@ if is_shop:
             lines.append(f"Total SGST: {rupees(total_sgst)}")
         else:
             lines.append(f"Total IGST: {rupees(total_gst)}")
-    lines.append(f"*GRAND TOTAL: {rupees(grand_total)}*")
+    lines.extend([
+        f"*GRAND TOTAL: {rupees(grand_total)}*",
+        f"Amount Paid: {rupees(paid_record)}",
+        f"Balance Due: {rupees(due_record)}",
+    ])
+    if grand_total > ZERO and due_record == ZERO:
+        lines.append("Status: *PAID IN FULL*")
+    elif paid_record > ZERO and due_record > ZERO:
+        lines.append("Status: *PARTIALLY PAID*")
+    elif due_record > ZERO:
+        lines.append("Status: *PAYMENT DUE*")
+    else:
+        lines.append("Status: *DRAFT*")
 
 
 # =========================================================
