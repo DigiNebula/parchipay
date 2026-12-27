@@ -1649,6 +1649,20 @@ if gst_enabled:
         tax_summary = invoice_row("IGST", rupees(total_gst))
     tax_summary += invoice_row("Total GST", rupees(total_gst))
 
+# Keep all dynamically generated totals markup together. Separate indented
+# HTML fragments inside st.markdown can be interpreted as a Markdown code block.
+totals_html = "".join([
+    '<div class="pp-total-line"><span>Subtotal / Taxable Value</span><strong>' +
+    invoice_escape(rupees(subtotal_value)) + '</strong></div>',
+    tax_summary,
+    invoice_row("Amount Paid", rupees(paid_value)),
+    invoice_row("Balance Due", rupees(due_value)),
+    '<div class="pp-total-line pp-grand"><span>' +
+    invoice_escape("Grand Total" if is_shop else "Total Fee") +
+    '</span><strong>' + invoice_escape(rupees(grand_value)) +
+    '</strong></div>'
+])
+
 status_text = (
     "PAID IN FULL" if not is_shop and due_final == ZERO and total_fee > ZERO
     else "PARTIALLY PAID" if not is_shop and due_final > ZERO
@@ -1735,14 +1749,7 @@ invoice_html = f"""
     </table>
   </div>
   <div class="pp-bottom">
-    <div class="pp-totals">
-      <div class="pp-total-line"><span>Subtotal / Taxable Value</span><strong>{invoice_escape(rupees(subtotal_value))}</strong></div>
-      {tax_summary}
-      {invoice_row("Amount Paid", rupees(paid_value))}
-      {invoice_row("Balance Due", rupees(due_value))}
-      <div class="pp-total-line pp-grand"><span>{'Grand Total' if is_shop else 'Total Fee'}</span>
-        <strong>{invoice_escape(rupees(grand_value))}</strong></div>
-    </div>
+    <div class="pp-totals">{totals_html}</div>
   </div>
   <div class="pp-status">{invoice_escape(status_text)}</div>
   <div class="pp-footer">Thank you. This document was created using ParchiPay by DigiNebula.</div>
