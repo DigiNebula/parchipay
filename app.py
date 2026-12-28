@@ -2372,18 +2372,20 @@ st.caption("Download the PDF, or use your device's share sheet and choose WhatsA
 share_col, download_col = st.columns(2)
 with share_col:
     pdf_b64 = base64.b64encode(invoice_pdf).decode("ascii")
+
     safe_share_name = json.dumps(
-    f"ParchiPay-{reference}.pdf"
-).replace("</", "<\\/")
+        f"ParchiPay-{reference}.pdf"
+    ).replace("</", "<\\/")
 
-safe_share_title = json.dumps(
-    f"{document_title} - {reference}"
-).replace("</", "<\\/")
+    safe_share_title = json.dumps(
+        f"{document_title} - {reference}"
+    ).replace("</", "<\\/")
 
-safe_share_text = json.dumps(
-    whatsapp_payment_message,
-    ensure_ascii=False
-).replace("</", "<\\/")
+    safe_share_text = json.dumps(
+        whatsapp_payment_message,
+        ensure_ascii=False
+    ).replace("</", "<\\/")
+
     components.html(
         f"""
         <div style="font-family:Arial,sans-serif;">
@@ -2398,27 +2400,41 @@ safe_share_text = json.dumps(
           const pdfBase64 = "{pdf_b64}";
           const shareButton = document.getElementById("pp-share-pdf");
           const shareStatus = document.getElementById("pp-share-status");
+
           shareButton.addEventListener("click", async function () {{
             try {{
               if (!navigator.share || !navigator.canShare) {{
                 shareStatus.textContent = "This browser cannot share files directly. Download the PDF, then attach it in WhatsApp.";
                 return;
               }}
+
               const binary = atob(pdfBase64);
               const bytes = new Uint8Array(binary.length);
-              for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-              const file = new File([bytes], {safe_share_name}, {{ type: "application/pdf" }});
+
+              for (let i = 0; i < binary.length; i++) {{
+                bytes[i] = binary.charCodeAt(i);
+              }}
+
+              const file = new File(
+                [bytes],
+                {safe_share_name},
+                {{ type: "application/pdf" }}
+              );
+
               const shareData = {{
-              files: [file],
-              title: {safe_share_title},
-              text: {safe_share_text}
+                files: [file],
+                title: {safe_share_title},
+                text: {safe_share_text}
               }};
+
               if (!navigator.canShare({{ files: [file] }})) {{
                 shareStatus.textContent = "File sharing is not supported here. Download the PDF and attach it in WhatsApp.";
                 return;
               }}
+
               await navigator.share(shareData);
               shareStatus.textContent = "Share sheet opened. Choose WhatsApp to send the PDF.";
+
             }} catch (error) {{
               if (error && error.name === "AbortError") {{
                 shareStatus.textContent = "Sharing cancelled.";
