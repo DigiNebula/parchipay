@@ -763,18 +763,13 @@ def call_deletion_process_diagnostic(test_header):
 
 def call_deletion_otp(action, payload):
     """Call the authenticated account-deletion OTP Edge Function."""
-
     try:
         if not DELETION_OTP_URL:
-            return False, {
-                "error": "Account-deletion service is not configured."
-            }
-        session = supabase.auth.get_session()
+            return False, {"error": "Account-deletion service is not configured."}
 
+        session = supabase.auth.get_session()
         if not session or not session.access_token:
-            return False, {
-                "error": "Your session has expired. Please log in again."
-            }
+            return False, {"error": "Your session has expired. Please log in again."}
 
         headers = {
             "Authorization": f"Bearer {session.access_token}",
@@ -801,23 +796,114 @@ def call_deletion_otp(action, payload):
             return True, result
 
         return False, {
-            "error": f"Account-deletion service returned HTTP {response.status_code}.",
+            "error": result.get(
+                "message",
+                f"Account-deletion service returned HTTP {response.status_code}."
+            ),
             "http_status": response.status_code,
         }
 
     except requests.Timeout:
         return False, {
-            "error": "Request timed out. Please check your connection."
+            "error": "Request timed out. Check your connection before trying again."
         }
-
     except requests.RequestException:
         return False, {
             "error": "Could not contact the account-deletion service."
         }
-
     except Exception:
         return False, {
             "error": "An unexpected account-deletion service error occurred."
+        }
+
+
+def call_deletion_process(request_id):
+    """
+    Process only the freshly verified user's deletion request.
+    Auth deletion is performed by the Edge Function after DB cleanup.
+    """
+    try:
+        if not DELETION_PROCESS_URL:
+            return False, {
+                "error": "Account-deletion processing service is not configured."
+            }
+
+        try:
+            parsed_request_id = str(uuid.UUID(str(request_id)))
+        except (ValueError, TypeError, AttributeError):
+            return False, {"error": "The deletion request ID is invalid."}
+
+        session = supabase.auth.get_session()
+        if not session or not session.access_token:
+            return False, {
+                "error": "Your session has expired. Please log in again."
+            }
+
+        headers = {
+            "Authorization": f"Bearer {session.access_token}",
+            "apikey": st.secrets["SUPABASE_KEY"],
+            "Content-Type": "application/json",
+        }
+
+        response = requests.post(
+            DELETION_PROCESS_URL,
+            headers=headers,
+            json={
+                "action": "process",
+                "request_id": parsed_request_id,
+            },
+            timeout=45,
+        )
+
+        try:
+            result = response.json()
+        except ValueError:
+            result = {}
+
+        if not isinstance(result, dict):
+            result = {}
+
+        completed = (
+            response.ok
+            and result.get("status") == "completed"
+            and result.get("deletion_performed") is True
+            and result.get("auth_account_deleted") is True
+        )
+
+        if completed:
+            return True, result
+
+        return False, {
+            "error": result.get(
+                "message",
+                result.get(
+                    "error",
+                    f"Deletion was not confirmed. HTTP {response.status_code}."
+                )
+            ),
+            "status": result.get("status", "not_confirmed"),
+            "http_status": response.status_code,
+        }
+
+    except requests.Timeout:
+        return False, {
+            "error": (
+                "The processing request timed out. Its final outcome is unknown. "
+                "Do not submit another processing request; check the deletion audit."
+            ),
+            "status": "outcome_unknown",
+        }
+    except requests.RequestException:
+        return False, {
+            "error": (
+                "The processing service could not be reached. "
+                "The final outcome is unknown; check the deletion audit before retrying."
+            ),
+            "status": "outcome_unknown",
+        }
+    except Exception:
+        return False, {
+            "error": "An unexpected processing error occurred. Check the deletion audit."
         }
 
 
@@ -1084,6 +1170,10 @@ else:
         st.session_state.pop("deletion_password_verified_expires_at", None)
         st.session_state.pop("deletion_challenge_id", None)
         st.session_state.pop("deletion_challenge_expires_at", None)
+        st.session_state.pop("deletion_pending_request_id", None)
+        st.session_state.pop("deletion_pending_request_user", None)
+        st.session_state.pop("deletion_processing_attempted", None)
+        st.session_state.pop("deletion_permanent_confirmation", None)
         st.session_state["show_authentication_screen"] = False
 
         st.rerun()
@@ -1151,7 +1241,7 @@ if is_registered_admin:
 
 
 # =========================================================
-# ACCOUNT DELETION — USER INTERFACE
+# ACCOUNT DELETION — USER-INITIATED, NO ADMIN APPROVAL
 # =========================================================
 
 if is_authenticated:
@@ -1160,13 +1250,15 @@ if is_authenticated:
         current_user_id = st.session_state["auth_user_id"]
 
         st.warning(
-            "Account deletion requires password verification, "
-            "email OTP verification and admin review."
+            "Deleting your account is permanent. After confirmation, "
+            "eligible account data will be deleted and your Supabase Auth "
+            "account will be deleted after database cleanup succeeds."
         )
 
         st.caption(
-            "Your account will not be deleted immediately. "
-            "A deletion request will first be reviewed."
+            "No routine admin approval is required. Records flagged for "
+            "possible legal retention cannot be automatically deleted while "
+            "the retention policy remains unconfirmed."
         )
 
         # -----------------------------------------------------
@@ -1212,15 +1304,8 @@ if is_authenticated:
                     st.session_state.pop(
                         "deletion_password_verified_expires_at", None
                     )
-                    st.error(
-                        result.get(
-                            "message",
-                            result.get("error", "Password verification failed."),
-                        )
-                    )
+                    st.error(result.get("error", "Password verification failed."))
 
-   
-    
         password_verified = (
             st.session_state.get("deletion_password_verified_user")
             == current_user_id
@@ -1235,6 +1320,8 @@ if is_authenticated:
             st.session_state.pop(
                 "deletion_password_verified_expires_at", None
             )
+            st.session_state.pop("deletion_challenge_id", None)
+            st.session_state.pop("deletion_challenge_expires_at", None)
 
         if password_verified:
             st.success("Password verification completed.")
@@ -1245,11 +1332,6 @@ if is_authenticated:
 
             st.divider()
             st.subheader("Step 2: Send Email OTP")
-
-            st.info(
-                "Enter your password again. The server will verify it "
-                "before creating and sending your OTP."
-            )
 
             with st.form("deletion_send_otp_form"):
                 deletion_password_send = st.text_input(
@@ -1284,16 +1366,11 @@ if is_authenticated:
                         st.info("The OTP expires in 3 minutes.")
                     else:
                         st.error(
-                            result.get(
-                                "message",
-                                result.get("error", "Could not send the OTP."),
-                            )
+                            result.get("error", "Could not send the OTP.")
                         )
 
-
-
         # -----------------------------------------------------
-        # STAGE 3 — VERIFY OTP AND SUBMIT REQUEST
+        # STAGE 3 — VERIFY OTP AND CREATE REQUEST
         # -----------------------------------------------------
 
         challenge_id = st.session_state.get("deletion_challenge_id")
@@ -1307,7 +1384,7 @@ if is_authenticated:
             challenge_id = None
             st.warning("OTP expired. Please request a new OTP.")
 
-        if challenge_id:
+        if password_verified and challenge_id:
             st.divider()
             st.subheader("Step 3: Verify Deletion OTP")
 
@@ -1323,7 +1400,7 @@ if is_authenticated:
                 )
 
                 verify_deletion_otp = st.form_submit_button(
-                    "Verify OTP & Submit Request",
+                    "Verify OTP",
                     use_container_width=True,
                 )
 
@@ -1342,26 +1419,158 @@ if is_authenticated:
                         )
 
                     if success:
+                        returned_request_id = result.get("request_id")
+
+                        try:
+                            returned_request_id = str(
+                                uuid.UUID(str(returned_request_id))
+                            )
+                        except (ValueError, TypeError, AttributeError):
+                            returned_request_id = None
+
                         st.session_state.pop("deletion_challenge_id", None)
-                        st.session_state.pop("deletion_challenge_expires_at", None)
                         st.session_state.pop(
-                            "deletion_password_verified_user", None
-                        )
-                        st.success(
-                            result.get(
-                                "message",
-                                "Deletion request submitted.",
-                            )
-                        )
-                        st.rerun()
-                    else:
-                        st.error(
-                            result.get(
-                                "message",
-                                result.get("error", "OTP verification failed."),
-                            )
+                            "deletion_challenge_expires_at", None
                         )
 
+                        if returned_request_id:
+                            st.session_state[
+                                "deletion_pending_request_id"
+                            ] = returned_request_id
+                            st.session_state[
+                                "deletion_pending_request_user"
+                            ] = current_user_id
+                            st.session_state[
+                                "deletion_processing_attempted"
+                            ] = False
+
+                            st.success(
+                                "OTP verified. Your deletion request is ready "
+                                "for your final confirmation."
+                            )
+                        else:
+                            st.error(
+                                "OTP verification succeeded, but the server "
+                                "did not return a valid request ID. No deletion "
+                                "processing was started. Check the backend response."
+                            )
+                    else:
+                        st.error(
+                            result.get("error", "OTP verification failed.")
+                        )
+
+        # -----------------------------------------------------
+        # STAGE 4 — EXPLICIT PERMANENT-DELETION CONFIRMATION
+        # -----------------------------------------------------
+
+        pending_request_id = st.session_state.get(
+            "deletion_pending_request_id"
+        )
+        pending_request_user = st.session_state.get(
+            "deletion_pending_request_user"
+        )
+
+        if (
+            pending_request_id
+            and pending_request_user == current_user_id
+        ):
+            st.divider()
+            st.subheader("Step 4: Confirm Permanent Deletion")
+
+            st.warning(
+                "This is the final step. Once processing succeeds, "
+                "your account and eligible data cannot be recovered."
+            )
+
+            permanent_confirmation = st.checkbox(
+                "I understand that I am permanently deleting my ParchiPay account.",
+                key="deletion_permanent_confirmation",
+            )
+
+            processing_already_attempted = st.session_state.get(
+                "deletion_processing_attempted", False
+            )
+
+            if processing_already_attempted:
+                st.error(
+                    "A processing attempt has already been made. "
+                    "Do not retry automatically. Check the deletion audit "
+                    "and processing outcome first."
+                )
+            else:
+                if st.button(
+                    "Permanently Delete My Account",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not permanent_confirmation,
+                    key="confirm_permanent_account_deletion",
+                ):
+                    # Set this before the network request to prevent accidental
+                    # duplicate processing on a rerun or uncertain timeout.
+                    st.session_state[
+                        "deletion_processing_attempted"
+                    ] = True
+
+                    with st.spinner(
+                        "Processing account deletion. Please do not close this page..."
+                    ):
+                        deletion_success, deletion_result = (
+                            call_deletion_process(pending_request_id)
+                        )
+
+                    if deletion_success:
+                        # Auth deletion has already been confirmed by the
+                        # Edge Function after successful database cleanup.
+                        st.session_state["account_deletion_completed"] = True
+
+                        for key in (
+                            "auth_user_id",
+                            "auth_email",
+                            "pending_signup_email",
+                            "deletion_password_verified_user",
+                            "deletion_password_verified_expires_at",
+                            "deletion_challenge_id",
+                            "deletion_challenge_expires_at",
+                            "deletion_pending_request_id",
+                            "deletion_pending_request_user",
+                            "deletion_processing_attempted",
+                            "deletion_permanent_confirmation",
+                        ):
+                            st.session_state.pop(key, None)
+
+                        try:
+                            supabase.auth.sign_out()
+                        except Exception:
+                            # The Auth account may already have been deleted.
+                            pass
+
+                        st.rerun()
+
+                    else:
+                        st.error(
+                            deletion_result.get(
+                                "error",
+                                "Deletion completion could not be confirmed."
+                            )
+                        )
+                        st.warning(
+                            "Do not submit another processing request. "
+                            "Check the deletion request's status and audit "
+                            "before any recovery action."
+                        )
+
+        elif pending_request_id:
+            st.warning(
+                "This pending deletion request belongs to another account "
+                "session and cannot be processed here."
+            )
+
+
+# Show confirmation after the deleted account has been signed out.
+if st.session_state.pop("account_deletion_completed", False):
+    st.success(
+        "Your ParchiPay account deletion has been completed successfully."
+    )
 
 
 # =========================================================
