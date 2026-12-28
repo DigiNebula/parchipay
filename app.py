@@ -1,3 +1,4 @@
+import json
 import requests
 import re
 import html as html_lib
@@ -1878,30 +1879,56 @@ lines.append("\nMade with ParchiPay by DigiNebula")
 
 bill_text = "\n".join(lines)
 
-# Build a separate short WhatsApp payment message.
+# Build a separate WhatsApp payment message.
 if pay_amount > ZERO:
+    if is_shop:
+        thank_you = f"Thank you for shopping with {business_display}!"
+        payment_request = (
+            "Kindly complete your pending payment at your convenience."
+        )
+        closing = "We appreciate your business!"
+    else:
+        thank_you = f"Thank you for choosing {business_display}!"
+        payment_request = (
+            "Kindly clear the pending fee at your convenience."
+        )
+        closing = "Thank you for trusting us with your learning journey!"
+
     if upi_link:
         whatsapp_payment_message = (
-            f"Hello! Your payment of {rupees(pay_amount)} is still pending "
-            f"for {business_display}.\n\n"
-            f"Please pay using this UPI link:\n{upi_link}\n\n"
-            "Thank you."
+            f"{thank_you}\n\n"
+            f"Payment Summary\n"
+            f"Amount Paid: {rupees(paid_record)}\n"
+            f"Amount Due: {rupees(due_record)}\n\n"
+            f"{payment_request}\n\n"
+            f"UPI ID: {upi.strip()}\n"
+            f"Tap to pay: {upi_link}\n\n"
+            f"{closing}"
         )
     else:
         whatsapp_payment_message = (
-            f"Hello! Your outstanding balance of {rupees(pay_amount)} "
-            f"is pending with {business_display}.\n\n"
+            f"{thank_you}\n\n"
+            f"Payment Summary\n"
+            f"Amount Paid: {rupees(paid_record)}\n"
+            f"Amount Due: {rupees(due_record)}\n\n"
+            f"{payment_request}\n"
             "Please contact the business for payment details.\n\n"
-            "Thank you."
+            f"{closing}"
         )
 else:
+    if is_shop:
+        thank_you = f"Thank you for shopping with {business_display}!"
+    else:
+        thank_you = f"Thank you for choosing {business_display}!"
+
     whatsapp_payment_message = (
-        f"Thank you for your payment!\n\n"
-        f"Your payment to {business_display} has been received in full.\n\n"
-        "Thank you for choosing us."
+        f"{thank_you}\n\n"
+        f"Amount Paid: {rupees(paid_record)}\n"
+        f"Amount Due: {rupees(due_record)}\n\n"
+        "We appreciate your trust!"
     )
 
-# Combine the invoice and payment message for WhatsApp.
+# Keep the invoice and payment message together for the WhatsApp text link.
 whatsapp_bill_text = (
     bill_text
     + "\n\n------------------------\n"
@@ -2345,9 +2372,18 @@ st.caption("Download the PDF, or use your device's share sheet and choose WhatsA
 share_col, download_col = st.columns(2)
 with share_col:
     pdf_b64 = base64.b64encode(invoice_pdf).decode("ascii")
-    safe_share_name = f"ParchiPay-{reference}.pdf"
-    safe_share_title = html_lib.escape(f"{document_title} - {reference}")
-    safe_share_text = html_lib.escape(f"{business_display} | {document_title} | {reference}")
+    safe_share_name = json.dumps(
+    f"ParchiPay-{reference}.pdf"
+).replace("</", "<\\/")
+
+safe_share_title = json.dumps(
+    f"{document_title} - {reference}"
+).replace("</", "<\\/")
+
+safe_share_text = json.dumps(
+    whatsapp_payment_message,
+    ensure_ascii=False
+).replace("</", "<\\/")
     components.html(
         f"""
         <div style="font-family:Arial,sans-serif;">
@@ -2371,8 +2407,12 @@ with share_col:
               const binary = atob(pdfBase64);
               const bytes = new Uint8Array(binary.length);
               for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-              const file = new File([bytes], "{safe_share_name}", {{ type: "application/pdf" }});
-              const shareData = {{ files: [file], title: "{safe_share_title}", text: "{safe_share_text}" }};
+              const file = new File([bytes], {safe_share_name}, {{ type: "application/pdf" }});
+              const shareData = {{
+              files: [file],
+              title: {safe_share_title},
+              text: {safe_share_text}
+              }};
               if (!navigator.canShare({{ files: [file] }})) {{
                 shareStatus.textContent = "File sharing is not supported here. Download the PDF and attach it in WhatsApp.";
                 return;
