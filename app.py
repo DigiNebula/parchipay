@@ -1852,9 +1852,12 @@ else:
         gst_profile["review_pending"].append("rate")
 
 
+
 # =========================================================
-# PAYMENT LINK
+# PAYMENT LINK + SMART WHATSAPP MESSAGE
 # =========================================================
+
+upi_link = ""
 
 if upi.strip() and pay_amount > ZERO:
     upi_link = (
@@ -1864,11 +1867,47 @@ if upi.strip() and pay_amount > ZERO:
         f"&am={pay_amount:.2f}"
         "&cu=INR"
     )
-    label = "Pay Pending Fee via UPI" if not is_shop else "Pay via UPI"
-    lines.append(f"\n💳 {label}:\n{upi_link}")
+
+# Build the main invoice text.
+if upi_link:
+    lines.append(
+        f"\n💳 Pay Outstanding Amount via UPI:\n{upi_link}"
+    )
 
 lines.append("\nMade with ParchiPay by DigiNebula")
+
 bill_text = "\n".join(lines)
+
+# Build a separate short WhatsApp payment message.
+if pay_amount > ZERO:
+    if upi_link:
+        whatsapp_payment_message = (
+            f"Hello! Your payment of {rupees(pay_amount)} is still pending "
+            f"for {business_display}.\n\n"
+            f"Please pay using this UPI link:\n{upi_link}\n\n"
+            "Thank you."
+        )
+    else:
+        whatsapp_payment_message = (
+            f"Hello! Your outstanding balance of {rupees(pay_amount)} "
+            f"is pending with {business_display}.\n\n"
+            "Please contact the business for payment details.\n\n"
+            "Thank you."
+        )
+else:
+    whatsapp_payment_message = (
+        f"Thank you for your payment!\n\n"
+        f"Your payment to {business_display} has been received in full.\n\n"
+        "Thank you for choosing us."
+    )
+
+# Combine the invoice and payment message for WhatsApp.
+whatsapp_bill_text = (
+    bill_text
+    + "\n\n------------------------\n"
+    + "*PAYMENT MESSAGE*\n"
+    + whatsapp_payment_message
+)
 
 
 # =========================================================
@@ -2250,12 +2289,15 @@ st.warning(
 # =========================================================
 
 digits = get_phone(cust_phone)
-encoded_bill = urllib.parse.quote(bill_text)
+
+encoded_bill = urllib.parse.quote(whatsapp_bill_text)
 wa_base = "https://api.whatsapp.com/send"
+
 wa_url = (
     f"{wa_base}?phone={digits}&text={encoded_bill}"
     if digits else f"{wa_base}?text={encoded_bill}"
 )
+
 
 invoice_pdf = make_invoice_pdf({
     "document_title": document_title,
